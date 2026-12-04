@@ -4,18 +4,13 @@ use base64::{
     Engine,
 };
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+use openssl::pkey::{Id, PKey};
 use p521::{ecdsa::signature::Signer as _, pkcs8::DecodePrivateKey as _};
 use reqwest::header::HeaderValue;
-use rsa::{
-    pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey},
-    pkcs8::DecodePrivateKey,
-    rand_core::{OsRng, RngCore},
-    traits::PublicKeyParts,
-    RsaPrivateKey,
-};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -197,22 +192,28 @@ fn key_material(
         }
     } else {
         let rsa = match der {
-            Some(bytes) if data_uri => RsaPrivateKey::from_pkcs8_der(&bytes)
+            Some(bytes) if data_uri => PKey::private_key_from_pkcs8(&bytes)
                 .map_err(|_| "ASAP data URI requires an RSA PKCS8 key.")?,
-            Some(bytes) => RsaPrivateKey::from_pkcs8_der(&bytes)
-                .or_else(|_| RsaPrivateKey::from_pkcs1_der(&bytes))
-                .map_err(|_| "Invalid ASAP RSA DER key.")?,
-            None => RsaPrivateKey::from_pkcs8_pem(&text)
-                .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&text))
-                .map_err(|_| "ASAP requires an unencrypted PKCS1 or PKCS8 RSA private key.")?,
+            Some(bytes) => {
+                PKey::private_key_from_der(&bytes).map_err(|_| "Invalid ASAP RSA DER key.")?
+            }
+            None => crate::rsa_key::from_pem(&text)
+                .ok_or("ASAP requires an unencrypted PKCS1 or PKCS8 RSA private key.")?,
         };
-        if !(2048..=8192).contains(&rsa.n().bits()) {
+        if rsa.id() != Id::RSA {
+            return Err("ASAP requires an unencrypted PKCS1 or PKCS8 RSA private key.".into());
+        }
+        if !(2048..=8192).contains(&rsa.bits()) {
             return Err("ASAP RSA keys must be between 2048 and 8192 bits.".into());
         }
-        let der = rsa
-            .to_pkcs1_der()
-            .map_err(|_| "Could not encode ASAP RSA key.")?;
-        EncodingKey::from_rsa_der(der.as_bytes())
+        if !crate::rsa_key::is_valid(&rsa) {
+            return Err("Invalid ASAP RSA private key.".into());
+        }
+        let der = Zeroizing::new(
+            rsa.private_key_to_der()
+                .map_err(|_| "Could not encode ASAP RSA key.")?,
+        );
+        EncodingKey::from_rsa_der(&der)
     };
     Ok((SigningKey::Jwt(key, algorithm), kid))
 }
@@ -270,9 +271,7 @@ pub(crate) fn header(c: &AsapCredentials) -> Result<HeaderValue, String> {
         .map_err(|_| "System clock is before Unix epoch.")?
         .as_secs();
     let mut random = [0u8; 20];
-    OsRng
-        .try_fill_bytes(&mut random)
-        .map_err(|_| "Could not generate an ASAP token ID.")?;
+    getrandom::fill(&mut random).map_err(|_| "Could not generate an ASAP token ID.")?;
     let jti: String = if postman {
         uuid::Uuid::new_v4().to_string()
     } else {
