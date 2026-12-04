@@ -6,7 +6,7 @@
   import Field from "./ui/Field.svelte";
   import Input from "./ui/Input.svelte";
   import Textarea from "./ui/Textarea.svelte";
-  import { updateSettings } from "$lib/workspace.svelte.js";
+  import { updateSettings } from "#lib/workspace.svelte.js";
 
   /** @type {{settings:Record<string, any>,onclose?:()=>void}} */
   let { settings, onclose = () => {} } = $props();

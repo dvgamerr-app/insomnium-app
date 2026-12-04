@@ -1,10 +1,15 @@
 import { defineConfig } from "vite";
+import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 const host = Bun.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [sveltekit()],
+  plugins: [
+    sveltekit({
+      adapter: adapter({ fallback: "index.html" }),
+    }),
+  ],
 
   // The app is a pure SPA (ssr = false), so skip the SSR dependency optimizer.
   ssr: { optimizeDeps: { noDiscovery: true, include: [] } },

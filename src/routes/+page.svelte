@@ -1,43 +1,43 @@
 <script>
-  import EmptyState from "$lib/components/ui/EmptyState.svelte";
-  import Toolbar from "$lib/components/ui/Toolbar.svelte";
-  import FormPanel from "$lib/components/ui/FormPanel.svelte";
-  import Feedback from "$lib/components/ui/Feedback.svelte";
+  import EmptyState from "#lib/components/ui/EmptyState.svelte";
+  import Toolbar from "#lib/components/ui/Toolbar.svelte";
+  import FormPanel from "#lib/components/ui/FormPanel.svelte";
+  import Feedback from "#lib/components/ui/Feedback.svelte";
 
-  import Field from "$lib/components/ui/Field.svelte";
-  import FilePicker from "$lib/components/ui/FilePicker.svelte";
-  import Checkbox from "$lib/components/ui/Checkbox.svelte";
-  import WindowControls from "$lib/components/ui/WindowControls.svelte";
-  import EditableName from "$lib/components/ui/EditableName.svelte";
-  import Textarea from "$lib/components/ui/Textarea.svelte";
-  import Select from "$lib/components/ui/Select.svelte";
-  import Input from "$lib/components/ui/Input.svelte";
-  import SplitPane from "$lib/components/ui/SplitPane.svelte";
-  import Modal from "$lib/components/ui/Modal.svelte";
-  import Button from "$lib/components/ui/Button.svelte";
-  import GitRecovery from "$lib/components/GitRecovery.svelte";
-  import GitPanel from "$lib/components/GitPanel.svelte";
-  import RunnerSidebar from "$lib/components/RunnerSidebar.svelte";
-  import RunnerPane from "$lib/components/RunnerPane.svelte";
-  import TemplatePromptDialog from "$lib/components/TemplatePromptDialog.svelte";
+  import Field from "#lib/components/ui/Field.svelte";
+  import FilePicker from "#lib/components/ui/FilePicker.svelte";
+  import Checkbox from "#lib/components/ui/Checkbox.svelte";
+  import WindowControls from "#lib/components/ui/WindowControls.svelte";
+  import EditableName from "#lib/components/ui/EditableName.svelte";
+  import Textarea from "#lib/components/ui/Textarea.svelte";
+  import Select from "#lib/components/ui/Select.svelte";
+  import Input from "#lib/components/ui/Input.svelte";
+  import SplitPane from "#lib/components/ui/SplitPane.svelte";
+  import Modal from "#lib/components/ui/Modal.svelte";
+  import Button from "#lib/components/ui/Button.svelte";
+  import GitRecovery from "#lib/components/GitRecovery.svelte";
+  import GitPanel from "#lib/components/GitPanel.svelte";
+  import RunnerSidebar from "#lib/components/RunnerSidebar.svelte";
+  import RunnerPane from "#lib/components/RunnerPane.svelte";
+  import TemplatePromptDialog from "#lib/components/TemplatePromptDialog.svelte";
   import {
     templatePrompt,
     cancelAllTemplatePrompts,
-  } from "$lib/template-prompt-dialog.js";
-  import CodeEditor from "$lib/components/CodeEditor.svelte";
+  } from "#lib/template-prompt-dialog.js";
+  import CodeEditor from "#lib/components/CodeEditor.svelte";
   import { onMount, onDestroy, untrack } from "svelte";
   import { isTauri } from "@tauri-apps/api/core";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import Icon from "$lib/components/Icon.svelte";
-  import RequestTree from "$lib/components/RequestTree.svelte";
-  import ResourceManager from "$lib/components/ResourceManager.svelte";
-  import CookieManager from "$lib/components/CookieManager.svelte";
-  import RequestEditor from "$lib/components/RequestEditor.svelte";
-  import ResponsePane from "$lib/components/ResponsePane.svelte";
-  import StreamPane from "$lib/components/StreamPane.svelte";
-  import GrpcPane from "$lib/components/GrpcPane.svelte";
-  import NewRequestMenu from "$lib/components/NewRequestMenu.svelte";
-  import ApiDesign from "$lib/components/ApiDesign.svelte";
+  import Icon from "#lib/components/Icon.svelte";
+  import RequestTree from "#lib/components/RequestTree.svelte";
+  import ResourceManager from "#lib/components/ResourceManager.svelte";
+  import CookieManager from "#lib/components/CookieManager.svelte";
+  import RequestEditor from "#lib/components/RequestEditor.svelte";
+  import ResponsePane from "#lib/components/ResponsePane.svelte";
+  import StreamPane from "#lib/components/StreamPane.svelte";
+  import GrpcPane from "#lib/components/GrpcPane.svelte";
+  import NewRequestMenu from "#lib/components/NewRequestMenu.svelte";
+  import ApiDesign from "#lib/components/ApiDesign.svelte";
   import {
     workspace as app,
     initialize,
@@ -60,17 +60,17 @@
     updateSettings,
     createWorkspaceWorkScope,
     cancelChangedGrpcCalls,
-  } from "$lib/workspace.svelte.js";
-  import { id, workspaceFor, protocolFor } from "$lib/model.js";
-  import { orderedChildren } from "$lib/resources.js";
-  import { curlRequestPatch, isCurlImport } from "$lib/curl-import.js";
-  import { pickImport, parseImport, exportData } from "$lib/import-export.js";
+  } from "#lib/workspace.svelte.js";
+  import { id, workspaceFor, protocolFor } from "#lib/model.js";
+  import { orderedChildren } from "#lib/resources.js";
+  import { curlRequestPatch, isCurlImport } from "#lib/curl-import.js";
+  import { pickImport, parseImport, exportData } from "#lib/import-export.js";
   import "@fontsource-variable/inter";
   import "@fontsource-variable/roboto-mono";
-  import "$lib/styles.css";
-  import "$lib/components/ui/controls.css";
-  import SettingsPanel from "$lib/components/SettingsPanel.svelte";
-  import Dropdown from "$lib/components/ui/Dropdown.svelte";
+  import "#lib/styles.css";
+  import "#lib/components/ui/controls.css";
+  import SettingsPanel from "#lib/components/SettingsPanel.svelte";
+  import Dropdown from "#lib/components/ui/Dropdown.svelte";
   const editingBlocked = $derived(
     app.draining || app.persistencePhase !== "idle",
   );
@@ -278,7 +278,7 @@
   async function chooseImportFile(file) {
     if (importBusy || modal !== "import") return;
     const revision = ++importRevision;
-    /** @type {import("$lib/workspace.svelte.js").ScopedWorkspaceWork|undefined} */ let work;
+    /** @type {import("#lib/workspace.svelte.js").ScopedWorkspaceWork|undefined} */ let work;
     importBusy = true;
     modalError = "";
     try {
