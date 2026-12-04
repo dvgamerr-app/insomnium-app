@@ -81,6 +81,8 @@ strip = true
 glib = { path = "vendor/glib" }
 reqwest = { path = "vendor/reqwest" }
 async-dnssd = { path = "vendor/async-dnssd" }
+picky = { path = "vendor/picky" }
+sspi = { path = "vendor/sspi" }
 http-auth = { path = "vendor/http-auth" }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
