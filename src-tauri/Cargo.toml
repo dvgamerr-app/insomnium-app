@@ -82,6 +82,8 @@ glib = { path = "vendor/glib" }
 reqwest = { path = "vendor/reqwest" }
 async-dnssd = { path = "vendor/async-dnssd" }
 oauth2 = { path = "vendor/oauth2" }
+tauri-plugin-opener = { path = "vendor/tauri-plugin-opener" }
+tauri-plugin-single-instance = { path = "vendor/tauri-plugin-single-instance" }
 picky = { path = "vendor/picky" }
 sspi = { path = "vendor/sspi" }
 http-auth = { path = "vendor/http-auth" }
