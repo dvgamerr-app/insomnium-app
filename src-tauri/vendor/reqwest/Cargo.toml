@@ -266,7 +266,7 @@ version = "0.0.10"
 optional = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.hickory-resolver]
-version = "0.25"
+version = "0.26.3"
 features = ["tokio"]
 optional = true
 
