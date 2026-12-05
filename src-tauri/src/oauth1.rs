@@ -1,16 +1,14 @@
-//! RFC 5849 request signatures using RustCrypto primitives (no token exchange).
+//! RFC 5849 request signatures.
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
+use openssl::{
+    hash::MessageDigest,
+    pkey::{PKey, Private},
+    rsa::Padding,
+    sign::Signer as OpenSslSigner,
+};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::{header, Request};
-use rsa::{
-    pkcs1::DecodeRsaPrivateKey,
-    pkcs1v15::SigningKey,
-    pkcs8::DecodePrivateKey,
-    signature::{RandomizedSigner, SignatureEncoding},
-    traits::PublicKeyParts,
-    RsaPrivateKey,
-};
 use serde::Deserialize;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -65,7 +63,7 @@ pub struct OAuth1Credentials {
 
 pub struct Signer<'a> {
     credentials: &'a OAuth1Credentials,
-    rsa: Option<SigningKey<Sha1>>,
+    rsa: Option<PKey<Private>>,
 }
 impl<'a> Signer<'a> {
     pub fn new(credentials: &'a OAuth1Credentials) -> Result<Self, String> {
@@ -112,15 +110,16 @@ impl<'a> Signer<'a> {
             return Err("OAuth1 legacy body exceeds 20 MiB.".into());
         }
         let rsa = if credentials.signature_method == "RSA-SHA1" {
-            let key = RsaPrivateKey::from_pkcs8_pem(&credentials.private_key)
-                .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&credentials.private_key))
-                .map_err(|_| {
-                    "OAuth1 requires an unencrypted PKCS#1 or PKCS#8 RSA private key in PEM format."
-                })?;
-            if key.n().bits() > 8192 {
+            let key = crate::rsa_key::from_pem(&credentials.private_key).ok_or(
+                "OAuth1 requires an unencrypted PKCS#1 or PKCS#8 RSA private key in PEM format.",
+            )?;
+            if key.bits() > 8192 {
                 return Err("OAuth1 RSA keys are limited to 8192 bits.".into());
             }
-            Some(SigningKey::<Sha1>::new(key))
+            if !crate::rsa_key::is_valid(&key) {
+                return Err("Invalid OAuth1 RSA private key.".into());
+            }
+            Some(key)
         } else {
             None
         };
@@ -141,14 +140,14 @@ impl<'a> Signer<'a> {
                 mac.update(data);
                 STANDARD.encode(mac.finalize().into_bytes())
             }
-            "RSA-SHA1" => STANDARD.encode(
-                self.rsa
-                    .as_ref()
-                    .ok_or("Missing RSA signer.")?
-                    .try_sign_with_rng(&mut rsa::rand_core::OsRng, data)
-                    .map_err(|_| "Could not sign OAuth1 request with the RSA key.")?
-                    .to_bytes(),
-            ),
+            "RSA-SHA1" => {
+                let key = self.rsa.as_ref().ok_or("Missing RSA signer.")?;
+                let error = "Could not sign OAuth1 request with the RSA key.";
+                let mut signer =
+                    OpenSslSigner::new(MessageDigest::sha1(), key).map_err(|_| error)?;
+                signer.set_rsa_padding(Padding::PKCS1).map_err(|_| error)?;
+                STANDARD.encode(signer.sign_oneshot_to_vec(data).map_err(|_| error)?)
+            }
             "PLAINTEXT" if legacy_plaintext => {
                 String::from_utf8(data.to_vec()).map_err(|_| "Invalid legacy OAuth1 input.")?
             }

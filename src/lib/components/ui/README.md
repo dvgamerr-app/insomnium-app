@@ -26,10 +26,10 @@ Single-choice `Select` and `Dropdown` use the same Lucide SVG chevron by default
 
 ```svelte
 <script>
-  import Dropdown from "$lib/components/ui/Dropdown.svelte";
-  import Input from "$lib/components/ui/Input.svelte";
-  import Field from "$lib/components/ui/Field.svelte";
-  import Button from "$lib/components/ui/Button.svelte";
+  import Dropdown from "#lib/components/ui/Dropdown.svelte";
+  import Input from "#lib/components/ui/Input.svelte";
+  import Field from "#lib/components/ui/Field.svelte";
+  import Button from "#lib/components/ui/Button.svelte";
   let name = $state("");
   let mode = $state("dark");
   let saving = $state(false);
