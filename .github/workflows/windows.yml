@@ -1,0 +1,149 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Check formatting
+        run: cargo +stable fmt --all --check
+      - name: Check Rust release tools formatting
+        run: cargo +stable fmt --manifest-path tools/Cargo.toml --check
+      - name: Locate Windows SDK shader compiler
+        shell: pwsh
+        run: |
+          $registryKey = 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots'
+          $sdkRoot = Get-ItemPropertyValue -Path $registryKey -Name KitsRoot10 -ErrorAction SilentlyContinue
+          if (-not $sdkRoot) {
+            $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          }
+          $sdkBin = Join-Path $sdkRoot 'bin'
+          $fxc = Join-Path $sdkBin '10.0.19041.0\x64\fxc.exe'
+          if (-not (Test-Path -LiteralPath $fxc -PathType Leaf)) {
+            $fxc = Get-ChildItem -LiteralPath $sdkBin -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+              Sort-Object { [version]$_.Name } -Descending |
+              ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+          }
+          if (-not $fxc) {
+            throw 'No x64 fxc.exe found in the Windows SDK.'
+          }
+          "GPUI_FXC_PATH=$fxc" >> $env:GITHUB_ENV
+      - name: Fetch locked Cargo dependencies
+        run: cargo +stable fetch --locked
+      - name: Fetch locked release tools
+        run: cargo +stable fetch --locked --manifest-path tools/Cargo.toml
+      - name: Prepare locked vendor sources
+        run: cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- vendor
+      - name: Verify sources and build optimized Windows release
+        run: cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- release
+      - name: Collect Windows dependency notices
+        run: cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- notices --vendor
+      - name: Stage portable files and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'insomnium-windows-x64'
+          New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+          $files = @(
+            'target/release/insomnium.exe',
+            'target/release/THIRD_PARTY_NOTICES.txt',
+            'target/release/THIRD_PARTY_NOTICES_MISSING.txt',
+            'LICENSE',
+            'README.md'
+          )
+          Copy-Item -LiteralPath $files -Destination $stage -ErrorAction Stop
+          Get-ChildItem -LiteralPath $stage -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+      - name: Verify isolated portable startup, UI Automation and shutdown
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference='Stop'
+          $stage=(New-Item -Path (Join-Path $env:RUNNER_TEMP 'portable-startup-check') -ItemType Directory).FullName
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'insomnium-windows-x64/insomnium.exe') -Destination $stage
+          $binary=Join-Path $stage 'insomnium.exe'
+          $log=Join-Path $stage 'stderr.txt'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Diagnostics;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class PortableCheck{
+              delegate bool EnumCallback(IntPtr h,IntPtr l);
+              [DllImport("user32.dll")] static extern bool EnumThreadWindows(int thread,EnumCallback callback,IntPtr arg);
+              [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder s,int n);
+              [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h,int m,IntPtr w,IntPtr l);
+              public static IntPtr Find(Process process){
+                  IntPtr window=IntPtr.Zero;
+                  foreach(ProcessThread thread in process.Threads){
+                      EnumThreadWindows(thread.Id,(h,l)=>{
+                          StringBuilder s=new StringBuilder(260);
+                          GetWindowText(h,s,s.Capacity);
+                          var title=s.ToString();
+                          if(title=="Insomnium"){ window=h; return false; }
+                          return true;
+                      },IntPtr.Zero);
+                  }
+                  return window;
+              }
+              public static bool Close(Process process){
+                  IntPtr window=Find(process);
+                  return window!=IntPtr.Zero && PostMessageW(window,16,IntPtr.Zero,IntPtr.Zero);
+              }
+          }
+          '@
+          Add-Type -AssemblyName UIAutomationClient
+          Add-Type -AssemblyName UIAutomationTypes
+          foreach($data in @('empty','populated')){
+            if($data -eq 'populated'){
+              $json='{"requests":[{"id":"b32758cc-bf69-41ce-b61d-cccbbbd8627d","name":"Portable smoke","url":"https://example.org"}],"selected":0,"preferences":{"light":true,"geometry":[-30000,-30000,940,620]}}'
+              [System.IO.File]::WriteAllText((Join-Path $stage 'profile/workspace.json'),$json)
+            }
+            $p=Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList '--portable' -PassThru -WorkingDirectory $stage -RedirectStandardError $log
+            try {
+              Start-Sleep -Seconds 4
+              $p.Refresh()
+              if($p.HasExited -or !$p.Responding -or !(Test-Path -LiteralPath (Join-Path $stage 'profile/workspace.lock'))){Get-Content $log -TotalCount 5;throw "Startup failed $data"}
+              $native=[PortableCheck]::Find($p)
+              if($native -eq [IntPtr]::Zero){throw "Missing application window for $data"}
+              $root=[System.Windows.Automation.AutomationElement]::FromHandle($native)
+              $controls=$root.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)
+              $names=@($controls | ForEach-Object { $_.Current.Name })
+              if($names -notcontains 'Request URL' -or $names -notcontains 'Send'){throw "Missing request controls for $data"}
+              if($data -eq 'populated' -and !($names -like '*Portable smoke*')){throw 'Saved request absent from UI Automation tree'}
+              if($data -eq 'populated'){
+                $tab=$controls | Where-Object { $_.Current.Name -eq 'Tab · Headers' } | Select-Object -First 1
+                if(!$tab -or $names -contains 'Request headers'){throw 'Unexpected initial editor state'}
+                $invoke=$tab.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+                if(!$invoke -or !$tab.Current.IsEnabled){throw 'Headers action is unavailable'}
+                "Headers action available through UI Automation"
+              }
+              "Portable $data responding with $($names.Count) accessible controls"
+            } finally {
+              if(!$p.HasExited -and (![PortableCheck]::Close($p) -or !$p.WaitForExit(6000))){
+                if(!$p.HasExited){$p.Kill(); $p.WaitForExit(5000) | Out-Null}
+                throw 'Window failed to close cleanly'
+              }
+            }
+            if($p.ExitCode -ne 0){throw "Exit code $($p.ExitCode)"}
+            if($data -eq 'populated' -and $json -cne [System.IO.File]::ReadAllText((Join-Path $stage 'profile/workspace.json'))){throw 'Profile modified unexpectedly'}
+          }
+      - name: Archive Windows build for verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: insomnium-windows-x64
+          if-no-files-found: error
+          path: ${{ runner.temp }}/insomnium-windows-x64

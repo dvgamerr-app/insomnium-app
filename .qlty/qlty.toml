@@ -60,23 +60,11 @@ mode = "comment"
 name = "default"
 default = true
 
-
-# Open advisories in transitive Tauri/GTK crates (glib, proc-macro-error, rsa)
-# have no fixed release yet. Cargo.lock is skipped until they do.
-[[exclude]]
-plugins = ["osv-scanner"]
-file_patterns = ["src-tauri/Cargo.lock"]
-
 [[plugin]]
 name = "actionlint"
 
 [[plugin]]
 name = "osv-scanner"
-
-[[plugin]]
-name = "prettier"
-package_file = "package.json"
-package_filters = ["prettier"]
 
 [[plugin]]
 name = "trufflehog"
