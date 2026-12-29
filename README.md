@@ -394,24 +394,9 @@ To package a Windows x64 build using the local Cargo cache, set `GPUI_FXC_PATH` 
 
 ```powershell
 cargo +stable fmt --all --check
-cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- vendor
-cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- release
-cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- notices --vendor
-
 $stage = Join-Path 'target' ('insomnium-package-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
-$files = @(
-    'target\release\insomnium.exe',
-    'target\release\THIRD_PARTY_NOTICES.txt',
-    'target\release\THIRD_PARTY_NOTICES_MISSING.txt',
-    'LICENSE',
-    'README.md'
-)
-Copy-Item -LiteralPath $files -Destination $stage -ErrorAction Stop
-Get-ChildItem -LiteralPath $stage -File | Sort-Object Name | ForEach-Object {
-    $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $($_.Name)"
-} | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+cargo +stable run --locked --offline --release --manifest-path tools/Cargo.toml -- portable $stage
+if ($LASTEXITCODE) { throw 'Portable build failed' }
 Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'insomnium-windows-x64.zip'
 ```
 

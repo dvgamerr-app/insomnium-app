@@ -13,8 +13,8 @@ use std::{
 use walkdir::WalkDir;
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
-const NOTICE_NAME: &str = "THIRD_PARTY_NOTICES.txt";
-const MISSING_NAME: &str = "THIRD_PARTY_NOTICES_MISSING.txt";
+pub(super) const NOTICE_NAME: &str = "THIRD_PARTY_NOTICES.txt";
+pub(super) const MISSING_NAME: &str = "THIRD_PARTY_NOTICES_MISSING.txt";
 const VENDOR_DIR: &str = "target/locked-vendor/sources";
 const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const STANDARD_DIGESTS: &[(&str, &[&str])] = &[

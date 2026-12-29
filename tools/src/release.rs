@@ -2,6 +2,26 @@ use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, process::Command};
 use walkdir::WalkDir;
 
+pub fn stage(root: &Path, output: &Path) -> Result<()> {
+    use crate::notices::{MISSING_NAME, NOTICE_NAME};
+    let release = root.join("target/release");
+    fs::create_dir(output).with_context(|| format!("Cannot create {}", output.display()))?;
+    let mut sums = String::new();
+    for (source, name) in [
+        (release.as_path(), "insomnium.exe"),
+        (root, "LICENSE"),
+        (root, "README.md"),
+        (&release, NOTICE_NAME),
+        (&release, MISSING_NAME),
+    ] {
+        let file = output.join(name);
+        fs::copy(source.join(name), &file).with_context(|| format!("Cannot stage {name}"))?;
+        sums.push_str(&format!("{}  {name}\n", crate::verify::hash_file(&file)?));
+    }
+    fs::write(output.join("SHA256SUMS.txt"), sums)?;
+    Ok(())
+}
+
 // GPUI 0.2.2 probes each adapter by creating a fully validated device and discarding it.
 fn reuse_device(source: &str) -> Result<String> {
     let (prefix, rest) = source

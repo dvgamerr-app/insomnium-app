@@ -74,9 +74,17 @@ fn main() -> Result<()> {
         ["vendor"] => vendor(&root, false),
         ["vendor", "--check"] => vendor(&root, true),
         ["release"] => release::build(&root),
+        ["portable", output] => {
+            vendor(&root, false)?;
+            release::build(&root)?;
+            notices::run(&root, true)?;
+            release::stage(&root, Path::new(output))
+        }
         ["notices"] => notices::run(&root, false),
         ["notices", "--vendor"] => notices::run(&root, true),
-        _ => bail!("Usage: insomnium-tools vendor [--check] | release | notices [--vendor]"),
+        _ => bail!(
+            "Usage: insomnium-tools vendor [--check] | release | notices [--vendor] | portable <new-directory>"
+        ),
     }
 }
 
