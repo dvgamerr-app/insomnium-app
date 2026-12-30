@@ -1,0 +1,9 @@
+/target/
+/tools/target/
+/artifacts/
+/native/%SystemDrive%/
+.env
+.env.*
+/_backup/
+/.migration-scaffold/
+nul
