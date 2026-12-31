@@ -394,6 +394,12 @@ impl Client {
             index
         };
         let (key, _, _) = *FIELDS.get(field).ok_or("Unknown request override.")?;
+        let kind = self.data.editor_request().kind.as_str();
+        if kind == "gRPC"
+            || (kind == "WebSocket" && field == REDIRECTS && action != "ReqNet:inherit")
+        {
+            return Err("This override is unavailable for the current protocol.".into());
+        }
         let source = self.fields[13].read(cx).value();
         let editing = self.request_network.editing == Some(field);
         let hint = if field == TIMEOUT {

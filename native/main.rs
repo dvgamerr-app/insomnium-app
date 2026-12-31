@@ -4743,7 +4743,13 @@ impl Client {
                 self.row = None;
                 self.recalled = None;
                 self.grpc_session.retire(&r.id);
-                r.kind = kind.into();
+                self.request_network = Default::default();
+                r.switch_protocol(kind, &mut self.data.preferences.body_drafts);
+                self.fields[0].update(cx, |input, cx| {
+                    let json = r.body_mode == "json" || r.body.trim_start().starts_with(['{', '[']);
+                    input.set_highlighter(Syntax::body(json).language(), cx);
+                    input.set_value(r.body.clone(), window, cx);
+                });
                 self.fields[2].update(cx, |input, cx| {
                     let pairs = row_kind(2, r).is_some();
                     input.set_placeholder(query_hint(&r.kind), window, cx);

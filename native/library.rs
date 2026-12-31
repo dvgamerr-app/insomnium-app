@@ -47,6 +47,8 @@ pub(super) struct Profile {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct Secrets {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    body_drafts: crate::model::BodyDrafts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     collection_auth: Vec<crate::collection_auth::SavedAuth>,
     variables: String,
@@ -148,6 +150,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Workspace, String> {
         workspace.private_environment = secrets.variables;
         workspace.preferences.saved_cookies = secrets.cookies;
         workspace.preferences.socket_messages = secrets.messages;
+        workspace.preferences.body_drafts = secrets.body_drafts;
         workspace.library.credentials = secrets.credentials;
         workspace.library.older = secrets.older;
     }
@@ -660,6 +663,7 @@ impl Workspace {
             );
         }
         let secrets = Secrets {
+            body_drafts: std::mem::take(&mut prefs.body_drafts),
             collection_auth: crate::collection_auth::SavedAuth::collect(self)?,
             variables: self.private_environment.clone(),
             cookies: std::mem::take(&mut prefs.saved_cookies),

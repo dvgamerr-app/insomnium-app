@@ -79,6 +79,26 @@ pub struct Request {
     pub kind: String,
 }
 
+pub(crate) type BodyDrafts =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, BodyDraft>>;
+
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
+pub(crate) struct BodyDraft {
+    body: String,
+    mode: String,
+    disabled: Vec<(usize, String)>,
+}
+
+impl Default for BodyDraft {
+    fn default() -> Self {
+        Self {
+            body: String::new(),
+            mode: "text".into(),
+            disabled: Vec::new(),
+        }
+    }
+}
+
 #[path = "rows.rs"]
 mod rows;
 pub(crate) use rows::{RowKind, editor_query, query_delimiter};
@@ -97,6 +117,20 @@ impl Default for Request {
 }
 
 impl Request {
+    pub(crate) fn switch_protocol(&mut self, kind: &str, drafts: &mut BodyDrafts) {
+        if self.kind == kind {
+            return;
+        }
+        let bodies = drafts.entry(self.id.clone()).or_default();
+        let next = bodies.remove(kind).unwrap_or_default();
+        let previous = BodyDraft {
+            body: std::mem::replace(&mut self.body, next.body),
+            mode: std::mem::replace(&mut self.body_mode, next.mode),
+            disabled: std::mem::replace(&mut self.disabled_form, next.disabled),
+        };
+        bodies.insert(std::mem::replace(&mut self.kind, kind.into()), previous);
+    }
+
     pub fn uses_http_method(&self) -> bool {
         matches!(self.kind.as_str(), "HTTP" | "GraphQL" | "SSE")
     }
@@ -234,6 +268,8 @@ pub fn valid_draft_name(name: &str) -> bool {
 #[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    #[serde(skip)]
+    pub(crate) body_drafts: BodyDrafts,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pending_no_auth: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -809,6 +845,9 @@ impl Workspace {
             .retain(|name, _| collections.contains(name.as_str()));
         let live: HashSet<_> = self.requests.iter().map(|r| r.id.clone()).collect();
         self.detach_history(|id| !live.contains(id));
+        self.preferences
+            .body_drafts
+            .retain(|id, _| live.contains(id));
         self.preferences
             .socket_messages
             .retain(|id, _| live.contains(id));

@@ -81,10 +81,22 @@ fn websocket_flush_acknowledgments_follow_wire_order_and_retire_on_close() {
         ));
     });
     let mut request = Request {
-        kind: "WebSocket".into(),
+        body: "http-only".into(),
+        body_mode: "none".into(),
         url,
         ..Default::default()
     };
+    let mut drafts = crate::model::BodyDrafts::new();
+    request.switch_protocol("WebSocket", &mut drafts);
+    assert!(request.body.is_empty());
+    request.body = "socket-only".into();
+    let mut drafts = serde_json::from_slice(&serde_json::to_vec(&drafts).unwrap()).unwrap();
+    request.switch_protocol("HTTP", &mut drafts);
+    assert_eq!(request.body, "http-only");
+    assert_eq!(request.body_mode, "none");
+    request.switch_protocol("WebSocket", &mut drafts);
+    assert_eq!(request.body, "socket-only");
+    request.body.clear();
     request.query = request.query_change("page=1\nlimit=20").unwrap();
     let (sender, receiver, gate) = stream::command_channel();
     for (sequence, kind, key, value) in [
