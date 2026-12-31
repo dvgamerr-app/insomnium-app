@@ -476,7 +476,9 @@ impl Workspace {
             if backup_path(&path).try_exists().map_err(|e| e.to_string())? {
                 return Err("Workspace missing. Restore the backup before saving.".into());
             }
-            return Ok(Self::empty());
+            let mut data = Self::empty();
+            data.library.profile = (path != workspace_path()?).then_some(path);
+            return Ok(data);
         };
         let mut data = profile.workspace;
         data.library.profile = (path != workspace_path()?).then_some(path);
@@ -491,31 +493,78 @@ impl Workspace {
         self.library.profile.clone().map_or_else(workspace_path, Ok)
     }
 
-    pub fn open_workspace(root: &Path) -> Result<Self, String> {
+    fn profile_slot(default: &Path, key: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
-        let binding = crate::workspace_git::Binding::open(root)?;
+        let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+        profile_directory(default).join(hash).join("profile.yaml")
+    }
+
+    fn project_profile(root: &Path) -> Result<PathBuf, String> {
         let default = workspace_path()?;
-        let primary = read_workspace(&default)?.is_some_and(|stored| {
-            stored
-                .workspace
-                .library
-                .workspace
-                .and_then(|p| p.canonicalize().ok())
-                .as_ref()
-                == Some(&binding.root)
-        });
-        let path = if primary {
-            default
-        } else {
-            let key = format!(
-                "{:x}",
-                Sha256::digest(binding.root.to_string_lossy().to_lowercase().as_bytes())
-            );
-            profile_directory(&default).join(key).join("profile.yaml")
-        };
-        let mut next = Self::load_profile(path.clone(), |_| {})?;
+        Ok(Self::profile_slot(
+            &default,
+            &root.to_string_lossy().to_lowercase(),
+        ))
+    }
+
+    // Both locations were used for Git before connected projects had dedicated profiles.
+    fn legacy_profiles(default: &Path) -> [PathBuf; 2] {
+        [
+            default.to_owned(),
+            Self::profile_slot(default, "insomnium:local-workspace"),
+        ]
+    }
+
+    pub fn copy_to_workspace(
+        &self,
+        binding: crate::workspace_git::Binding,
+    ) -> Result<Self, String> {
+        let mut draft = self.clone();
+        draft.hydrate_all()?;
+        for row in &mut draft.history {
+            if row.deferred.is_some() {
+                *row = self.history_entry(row)?.into_owned();
+            }
+        }
+        let empty = std::mem::take(&mut draft.library.empty_collections);
+        draft.library = Default::default();
+        draft.library.empty_collections = empty;
+        draft.library.profile = Some(Self::project_profile(&binding.root)?);
+        draft.library.binding = Some(binding);
+        draft.base = None;
+        draft.reviewed_backup = None;
+        draft.save()?;
+        Ok(draft)
+    }
+
+    pub fn standalone_after_failure(root: &Path) -> Result<Self, String> {
+        let key = format!("standalone:{}", root.to_string_lossy().to_lowercase());
+        Self::load_profile(Self::profile_slot(&workspace_path()?, &key), |_| {})
+    }
+    pub fn open_workspace(root: &Path) -> Result<Self, String> {
+        Self::open_project(root, false)
+    }
+    pub fn open_after_failure(root: &Path) -> Result<Self, String> {
+        Self::open_project(root, true)
+    }
+    fn open_project(root: &Path, recover: bool) -> Result<Self, String> {
+        let binding = crate::workspace_git::Binding::open(root)?;
+        let mut path = Self::project_profile(&binding.root)?;
+        for candidate in Self::legacy_profiles(&workspace_path()?) {
+            let Some(bound) = (match read_workspace(&candidate) {
+                Err(_) if recover && active_profile().as_ref() == Ok(&candidate) => continue,
+                result => result?,
+            })
+            .and_then(|saved| saved.workspace.library.workspace) else {
+                break;
+            };
+            if bound.canonicalize().ok().as_ref() == Some(&binding.root) {
+                path = candidate;
+                break;
+            }
+        }
+        let mut next = Self::load_profile(path, |_| {})?;
         if next.base.is_none() {
-            next.library.profile = Some(path);
             next.reload_workspace(binding, &[])?;
             // Only seed the first visit. An empty saved tab strip is intentional.
             if let Some(request) = next.requests.get(next.selected) {
@@ -529,7 +578,21 @@ impl Workspace {
     }
 
     pub fn local_workspace() -> Result<Self, String> {
-        Self::load_profile(workspace_path()?, |_| {})
+        let default = workspace_path()?;
+        let mut path = Self::profile_slot(&default, "insomnium:local-only");
+        for candidate in Self::legacy_profiles(&default) {
+            if !read_workspace(&candidate)?
+                .is_some_and(|saved| saved.workspace.library.workspace.is_some())
+            {
+                path = candidate;
+                break;
+            }
+        }
+        let local = Self::load_profile(path, |_| {})?;
+        if local.library.binding.is_some() {
+            return Err("Local profile belongs to a workspace".into());
+        }
+        Ok(local)
     }
 
     pub fn workspace_name(&self) -> String {
@@ -1158,7 +1221,7 @@ impl std::io::Write for StageWriter<'_> {
     }
 }
 
-fn active_profile() -> Result<PathBuf, String> {
+pub(super) fn active_profile() -> Result<PathBuf, String> {
     let default = workspace_path()?;
     let directory = profile_directory(&default);
     if !directory.try_exists().map_err(|e| e.to_string())? {

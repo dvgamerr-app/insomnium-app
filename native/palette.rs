@@ -252,6 +252,7 @@ impl Client {
             ("Shortcuts", 0, APPLICATION_COMMANDS[5].0),
             ("About", 0, APPLICATION_COMMANDS[6].0),
             ("Exit", 0, APPLICATION_COMMANDS[7].0),
+            ("Home", 0, "Home"),
             ("Workspace:menu", 0, "Manage workspaces"),
             ("Collection:menu", 0, "Collections"),
             ("Collection:manage", 0, "Manage collection"),

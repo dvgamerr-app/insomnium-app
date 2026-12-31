@@ -691,6 +691,13 @@ impl Client {
             signing: Default::default(),
             network: Default::default(),
         };
+        match startup::Startup::load() {
+            Ok(value) => {
+                app.startup = value;
+                app.home.startup_ready = true;
+            }
+            Err(error) => app.message = format!("Could not load startup settings: {error}"),
+        }
         app.collections.window = Some(window.window_handle());
         {
             let index = app
@@ -6339,13 +6346,86 @@ _=>div().size_full().child(v_flex().w_full()
             .accessibility
             .finish(v_flex())
             .capture_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if app.ui.active_tool == Some(Tool::Manage)
+                    && app.ui.manage_section == 2
+                    && app.tree.popup.is_none()
+                    && app.tree.edit.is_none()
+                    && app.confirm.is_none()
+                    && app.ui.drawer.is_none()
+                    && app.variable_keys(event, window, cx)
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if !app.git_ui.dock.is_empty() && app.git_dock_keys(event, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if app.ui.active_tool == Some(Tool::Settings)
+                    && app.ui.drawer.is_none()
+                    && app.confirm.is_none()
+                    && app.settings_keys(event, window, cx)
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if key == "escape" && cx.stop_active_drag(window) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.modifiers.control
+                    && event.keystroke.key == "f"
+                    && app.can_find_response()
+                    && app.ui.drawer.is_none()
+                    && app.picker.is_none()
+                    && app.ui.renaming.is_none()
+                    && app.output_menu.is_none()
+                    && (app.ui.response_expanded
+                        || ![0, 1, 2, 26].iter().any(|&i: &usize| {
+                            app.fields[i].read(cx).focus_handle(cx).is_focused(window)
+                        }))
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    app.dispatch("Find response", 0, window, cx);
+                    return;
+                }
                 if app.ui.renaming.is_some()
                     && matches!(event.keystroke.key.as_str(), "enter" | "escape")
                 {
                     cx.stop_propagation();
                     window.prevent_default();
                     app.finish_rename(event.keystroke.key == "enter", window, cx);
+                    if event.keystroke.key == "enter" {
+                        app.fields[9].read(cx).focus_handle(cx).focus(window);
+                    }
                     return;
+                }
+                if let Some(picker) = app.picker.as_ref().filter(|p| p.completion.is_none())
+                    && event.keystroke.key == "enter"
+                    && event.keystroke.modifiers == Default::default()
+                {
+                    let search = app.fields[51].read(cx);
+                    let action = if search.focus_handle(cx).is_focused(window) {
+                        let (matches, page) = picker.results(&search.value());
+                        matches
+                            .get(page * review::PAGE_SIZE)
+                            .map(|&i| ("Choose tag", i))
+                    } else if app.fields[52].read(cx).focus_handle(cx).is_focused(window) {
+                        Some(("Insert expression", 0))
+                    } else {
+                        None
+                    };
+                    if let Some((action, index)) = action {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        app.dispatch(action, index, window, cx);
+                        return;
+                    }
                 }
                 if app.row_mode
                     && app.picker.is_none()
@@ -6384,6 +6464,11 @@ _=>div().size_full().child(v_flex().w_full()
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _, _, cx| {
+                    if app.home.resizing {
+                        app.home.resizing = false;
+                        app.save_sidebar_width();
+                        cx.notify();
+                    }
                     if app.resizing {
                         app.resizing = false;
                         cx.notify()
@@ -6391,6 +6476,17 @@ _=>div().size_full().child(v_flex().w_full()
                 }),
             )
             .on_mouse_move(cx.listener(move |app, event: &MouseMoveEvent, _, cx| {
+                if app.home.resizing {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        app.startup.sidebar_width =
+                            Some(f32::from(event.position.x).round().clamp(220., 280.) as u16);
+                    } else {
+                        app.home.resizing = false;
+                        app.save_sidebar_width();
+                    }
+                    cx.notify();
+                    return;
+                }
                 if !app.resizing {
                     return;
                 }
@@ -6411,6 +6507,7 @@ _=>div().size_full().child(v_flex().w_full()
                         .clamp(30., 70.) as u8;
                     if app.data.preferences.split != split {
                         app.data.preferences.split = split;
+                        app.schedule_save(cx);
                         cx.notify()
                     }
                 }
@@ -6677,7 +6774,14 @@ fn main() {
             if let Err(error)=cx.open_window(options, |window, cx| {
                 let client = cx.new(|cx| {
                     let accessibility = accessibility::Accessibility::new(window, cx);
+                    let previous_error = loaded.as_ref().err().cloned();
                     let mut app = Client::new(loaded, window, cx, accessibility);
+                    if let Err(e) = app.startup_view(previous_error.as_deref(), window, cx) {
+                        app.message = match previous_error {
+                            Some(previous) => format!("{e} Previous workspace: {previous}"),
+                            None => e,
+                        };
+                    }
                     if let Err(e) = window_menu::file_drop::install(window, cx) {
                         app.message = format!("Windows file drop unavailable. Use Open. {e}")
                     }
@@ -6741,6 +6845,25 @@ fn main() {
                                 app.message =
                                     "Unsaved changes. Save or close again to discard.".into();
                                 cx.notify();
+                                return false;
+                            }
+                            if app.home.startup_ready && !app.home.skip_startup {
+                                let home = app.ui.active_tool == Some(Tool::Home);
+                                if app.startup.last_home != home {
+                                    app.startup.last_home = home;
+                                    if let Err(e) = app.startup.save() {
+                                        app.startup.last_home = !home;
+                                        app.home.skip_startup = true;
+                                        app.message = format!("{e}. Close again to skip saving the startup view.");
+                                        cx.notify();
+                                        return false;
+                                    }
+                                }
+                            }
+                            if current==app.saved && !app.home.skip_index && let Err(e)=app.save_home_index(){
+                                app.message=format!("Could not save recent requests: {e}. Close again to skip recent activity.");
+                                cx.notify();
+                                app.home.skip_index=true;
                                 return false;
                             }
                             app.grpc_session.clear();

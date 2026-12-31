@@ -720,6 +720,7 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.invoke("Jump · Settings");
     ui.assert_tool_page("Settings");
     ui.assert_no_control_prefix("Jump · ");
+    ui.invoke_prefix("SelectTab · ");
     ui.invoke("History panel · History");
     ui.assert_tool_page("History");
     ui.invoke("Console");

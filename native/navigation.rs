@@ -20,6 +20,7 @@ pub(super) enum Tool {
 impl Tool {
     pub fn title(self) -> &'static str {
         match self {
+            Self::Home => "Home",
             Self::Workspace => "Workspace",
             Self::Collections => "Collections",
             Self::Manage => "Manage",
@@ -34,6 +35,7 @@ impl Tool {
     }
     pub(super) fn action(self) -> (&'static str, usize) {
         match self {
+            Self::Home => ("Home", 0),
             Self::Workspace => ("Workspace:menu", 0),
             Self::Collections => ("Collection:create", 0),
             Self::Manage => ("Collection:manage", 0),
@@ -193,6 +195,7 @@ impl Client {
         if self.ui.active_tool == Some(Tool::Sync) {
             self.git_ui.visible = false;
         }
+        self.home.return_from = None;
         if self.ui.active_tool.take().is_some() {
             self.restore_request_result();
             self.panel = self.ui.request_panel;

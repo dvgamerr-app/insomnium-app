@@ -124,6 +124,72 @@ fn copy_move_and_delete_keep_folder_ownership_consistent() {
 }
 
 #[test]
+fn home_preserves_custom_http_methods_for_pinned_and_recent_requests() {
+    let mut workspace = Workspace::default();
+    for (method, expected, pinned) in [
+        ("REPORT2", "REPORT2", true),
+        ("X_CUSTOM", "X_CUSTOM", false),
+        ("BAD METHOD", "", true),
+    ] {
+        let request = Request {
+            method: method.into(),
+            pinned,
+            ..Request::new()
+        };
+        let used = std::collections::BTreeMap::from([(request.id.clone(), 1)]);
+        workspace.requests = vec![request];
+        let rows = crate::home_index::current_rows(&workspace, &used);
+        assert_eq!(rows[0].method, expected);
+    }
+}
+
+#[test]
+fn pinned_requests_do_not_consume_home_recent_slots() {
+    let mut workspace = Workspace::default();
+    let mut used = std::collections::BTreeMap::new();
+    workspace.requests = (1..=201u64)
+        .map(|n| {
+            let request = Request {
+                id: uuid::Uuid::from_u128(n as u128).to_string(),
+                pinned: n > 101,
+                ..Request::new()
+            };
+            used.insert(request.id.clone(), n);
+            request
+        })
+        .collect();
+    let rows = crate::home_index::current_rows(&workspace, &used);
+    assert_eq!(rows.iter().filter(|row| row.pinned).count(), 100);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| !row.pinned)
+            .map(|row| row.used)
+            .collect::<Vec<_>>(),
+        (2..=101).rev().collect::<Vec<_>>()
+    );
+    workspace.requests[100].pinned = true;
+    let rows = crate::home_index::current_rows(&workspace, &used);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| !row.pinned)
+            .map(|row| row.used)
+            .collect::<Vec<_>>(),
+        (1..=100).rev().collect::<Vec<_>>()
+    );
+    workspace.requests[200].pinned = false;
+    let rows = crate::home_index::current_rows(&workspace, &used);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| !row.pinned)
+            .map(|row| row.used)
+            .collect::<Vec<_>>(),
+        std::iter::once(201)
+            .chain((2..=100).rev())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn sibling_order_changes_sidebar_without_reordering_requests() {
     let mut workspace = Workspace::default();
     workspace.requests[0].folder = "Parent/B".into();
