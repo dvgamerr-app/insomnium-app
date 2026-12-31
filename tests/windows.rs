@@ -2518,6 +2518,63 @@ fn shadowing_a_selected_global_tag_before_insertion_preserves_the_url() {
 
 #[test]
 #[ignore = "requires Windows GPUI on a private desktop"]
+fn request_drafts_follow_the_row_and_protocol_across_navigation() {
+    let root = fixture();
+    seed(
+        root.path(),
+        serde_json::json!({"requests":[{
+            "id":uuid::Uuid::new_v4().to_string(), "url":"https://example.test/",
+            "query":"page=1", "body":"http-only"
+        }]}),
+    );
+    let app = Session::open(root.path());
+    let ui = Controls::new(&app);
+    ui.invoke("Tab · Params");
+    ui.invoke("Select row · 1 · On  page");
+    ui.invoke("Pick tag · Insert tag");
+    ui.open_environment();
+    ui.invoke("Close tool · Close Environment");
+    ui.focus("Template expression");
+    app.type_text("region");
+    ui.invoke("Insert expression");
+    ui.invoke("Replace row");
+    ui.invoke("Request options");
+    ui.invoke("Tab · Request network");
+    ui.invoke("ReqNet:edit · Edit redirect limit");
+    ui.find("ReqNet:apply · Apply");
+    ui.invoke_prefix("Protocol · HTTP");
+    ui.invoke("Change type");
+    ui.invoke("Choose protocol · WebSocket");
+    ui.find("Protocol · WebSocket");
+    ui.assert_no_control_prefix("ReqNet:apply");
+    ui.open_request_authorization();
+    ui.find("Auth mode · No Auth");
+    app.command(0, 2);
+    ui.find("Saved locally");
+    let saved = saved_fixture(root.path()).unwrap();
+    let request = &saved["requests"][0];
+    assert_eq!(request["kind"], "WebSocket");
+    assert!(request["query"].as_str().unwrap().contains("region"));
+    assert!(!saved.to_string().contains("http-only"));
+    drop(ui);
+    app.exit();
+
+    let app = Session::open(root.path());
+    let ui = Controls::new(&app);
+    ui.invoke("Protocol · WebSocket");
+    ui.invoke("Choose protocol · HTTP");
+    app.command(0, 2);
+    ui.find("Saved locally");
+    assert_eq!(
+        saved_fixture(root.path()).unwrap()["requests"][0]["body"],
+        "http-only"
+    );
+    drop(ui);
+    app.exit();
+}
+
+#[test]
+#[ignore = "requires Windows GPUI on a private desktop"]
 fn switching_tabs_retires_the_url_tag_picker() {
     let root = fixture();
     let first = uuid::Uuid::new_v4().to_string();

@@ -39,10 +39,7 @@ impl RowKind {
     fn bulk_value(self, text: &str) -> String {
         match self {
             Self::Headers => header_lines(text, false),
-            Self::Query => text
-                .trim_end_matches(['\r', '\n'])
-                .replace("\r\n", "\n")
-                .replace('\n', "&"),
+            Self::Query => text.replace("\r\n", "\n").replace('\n', "&"),
             Self::Form => text.to_owned(),
         }
     }

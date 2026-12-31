@@ -7,6 +7,13 @@ use std::{fs, net::TcpListener, sync::atomic::AtomicBool};
 
 #[test]
 fn edit_rows_round_trip_send_ordered_bytes_and_recall_response() {
+    for raw in ["page=1&limit=20&", "page=1&&", "page=1&flag"] {
+        let edited = RowKind::Query.bulk_text(raw).replace("page=1", "page=2");
+        assert_eq!(
+            RowKind::Query.bulk_change(&edited, raw),
+            Some(raw.replace("page=1", "page=2"))
+        );
+    }
     let (mut draft, worker) = peer(vec![reply(
         "200 OK",
         "Content-Type: application/json\r\nSet-Cookie: session=test; Path=/\r\n",

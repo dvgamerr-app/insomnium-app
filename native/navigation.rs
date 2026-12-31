@@ -77,7 +77,7 @@ pub(super) struct Ui {
     pub(super) settings_section: usize,
     pub(super) cookie_preview: Option<String>,
     pub(super) request_panel: usize,
-    pub(super) parked_picker: Option<TagPicker>,
+    pub(super) parked_picker: Option<(TagPicker, usize, bool, Option<usize>)>,
     pub(super) runner_action: Option<&'static str>,
     pub(super) runner_picker: Option<usize>,
     pub(super) runner_advanced: bool,
@@ -228,7 +228,16 @@ impl Client {
             self.collections.page = None;
             self.auth_ui = Default::default();
             self.ui.cookie_preview = None;
-            self.picker = self.ui.parked_picker.take();
+            self.picker = self
+                .ui
+                .parked_picker
+                .take()
+                .map(|(picker, panel, rows, row)| {
+                    self.panel = panel;
+                    self.row_mode = rows;
+                    self.row = row;
+                    picker
+                });
         }
         self.ui.drawer = None;
     }
@@ -664,7 +673,10 @@ impl Client {
             && active.is_none()
             && self.picker.as_ref().is_some_and(|p| p.completion.is_none())
         {
-            self.ui.parked_picker = self.picker.take();
+            self.ui.parked_picker = self
+                .picker
+                .take()
+                .map(|picker| (picker, self.panel, self.row_mode, self.row));
         }
         if matches!(
             action,
