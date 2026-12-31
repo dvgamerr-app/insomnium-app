@@ -132,12 +132,26 @@ pub(super) fn report_list(
     .min_h(px(100.))
 }
 
+pub(super) fn sidebar_badge(label: &str) -> String {
+    match label {
+        "GraphQL" => "GQL".into(),
+        "WebSocket" => "WS".into(),
+        "QUERY" => "QRY".into(),
+        "DELETE" => "DEL".into(),
+        "PATCH" => "PTCH".into(),
+        "OPTIONS" => "OPT".into(),
+        other => other.chars().take(4).collect(),
+    }
+}
+
 pub(super) fn icon(name: &str) -> Div {
     let glyph = match name {
         "layers" => "\u{e81e}",
         "chevron-down" => "\u{e70d}",
         "chevron-right" => "\u{e76c}",
         "search" => "\u{e721}",
+        "expand" => "\u{e740}",
+        "restore" => "\u{e73f}",
         "settings" => "\u{e713}",
         "plus" => "\u{e710}",
         "more" => "\u{e712}",
@@ -149,6 +163,7 @@ pub(super) fn icon(name: &str) -> Div {
         "copy" => "\u{e8c8}",
         "download" => "\u{e896}",
         "close" => "\u{e711}",
+        "check" => "\u{e73e}",
         "code" => "\u{e943}",
         "pin" => "\u{e718}",
         "filter" => "\u{e71c}",
@@ -174,6 +189,36 @@ pub(super) fn icon(name: &str) -> Div {
         .text_size(rems(0.875))
         .line_height(relative(1.))
         .child(glyph)
+}
+
+fn gitlab_icon() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, (), window, _| {
+            let unit = bounds.size.width / 24.;
+            let pos = |x, y| bounds.origin + point(unit * x, unit * y);
+            let mut path = gpui::PathBuilder::fill();
+            path.move_to(pos(12., 22.));
+            for (x, y) in [
+                (2., 14.),
+                (1., 11.),
+                (4., 2.),
+                (7.5, 9.),
+                (16.5, 9.),
+                (20., 2.),
+                (23., 11.),
+                (22., 14.),
+            ] {
+                path.line_to(pos(x, y));
+            }
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(0xfc6d26));
+            }
+        },
+    )
+    .size(rems(1.))
+    .flex_none()
 }
 
 fn branch_icon(color: Rgba) -> impl IntoElement {
@@ -217,9 +262,15 @@ impl Client {
         active: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if i == self.data.selected
-            && let Some((source, input)) = &self.ui.renaming
+        if let Some((source, input)) = &self.ui.renaming
             && action == *source
+            && self
+                .tree
+                .rename_id
+                .as_ref()
+                .map_or(i == self.data.selected, |id| {
+                    self.data.requests.get(i).is_some_and(|r| &r.id == id)
+                })
         {
             return div()
                 .id("rename-request")
@@ -234,6 +285,7 @@ impl Client {
         let label = label.into();
         let enabled = self.command_enabled(action, i);
         let access_name = match action {
+            "Editor font −" | "Editor font +" => Some(action.into()),
             "History" => self.data.history.get(i).map(|entry| {
                 format!(
                     "History · {label} · {} · {} · {} ms{}",
@@ -243,18 +295,37 @@ impl Client {
                     if active { " · Selected" } else { "" }
                 )
             }),
+            "Row:menu" => self
+                .data
+                .requests
+                .get(i)
+                .map(|r| format!("Request actions · {}", r.name)),
             "Collection:tools" | "Tree:add" => self
                 .sidebar
                 .fold_paths
                 .get(i)
                 .map(|path| format!("{action} · {}", path.trim_end_matches('/'))),
-            "Git:diff" => self
+            "Dock:open"
+                if self.git_ui.branch.is_some() && !self.data.preferences.git_disconnected =>
+            {
+                Some(format!(
+                    "Dock:open · {} · {label}",
+                    self.git_ui.sync_label()
+                ))
+            }
+            "Git:diff" | "Dock:diff" => self
                 .git_ui
                 .changes
                 .get(i)
-                .map(|change| format!("Git:diff · {}", change.path)),
+                .map(|change| format!("{action} · {}", change.path)),
+            "Search commands" => Some("Search commands · Search commands (Ctrl+K)".into()),
+            "Protocol" if i == 0 && self.data.editor_request().uses_http_method() => Some(format!(
+                "Protocol · {label} · {}",
+                self.fields[8].read(cx).value()
+            )),
             "Workspace switch" => Some(format!("Workspace · {label}")),
             "Environment switch" => Some(format!("Tab · Environment · {label}")),
+            "ReqNet:defaults" => Some(label.to_string()),
             "Settings" | "Git" | "Runner" | "Import / Spec" | "Network" | "Signing" => {
                 Some(format!("Tab · {action}"))
             }
@@ -281,11 +352,14 @@ impl Client {
             } else {
                 app.dispatch(action, i, window, cx);
             }
+            if matches!(action, "Select" | "Fold") && app.ui.renaming.is_none() {
+                app.accessibility.focus_row(action, i, window);
+            }
         });
         let light = self.data.preferences.light;
-        let palette = theme::Palette::new(light, self.data.preferences.nocturne);
+        let palette = theme::Palette::new(&self.data.preferences);
         let sidebar_row = matches!(action, "Select" | "Fold");
-        let sidebar_action = matches!(action, "Tree:add" | "Collection:tools");
+        let sidebar_action = matches!(action, "Tree:add" | "Collection:tools" | "Row:menu");
         let row = sidebar_row || action == "History";
         let close_tab = matches!(action, "Close request" | "Close tool");
         let strip_tab = close_tab || matches!(action, "SelectTab" | "Tool");
@@ -302,12 +376,21 @@ impl Client {
                 | "Report view"
                 | "Manage section"
                 | "Settings section"
+                | "Import section"
                 | "Env section"
         ) || request_tab;
         let primary = matches!(
             action,
             "Send"
+                | "Apply method"
+                | "Insert expression"
                 | "Env apply"
+                | "Import"
+                | "Import env"
+                | "Import messages"
+                | "HAR + history"
+                | "Lint"
+                | "List tests"
                 | "Auth setup"
                 | "Auth save"
                 | "Runner retry"
@@ -318,18 +401,28 @@ impl Client {
                 | "Git:resolve-sync"
                 | "Collection:submit"
         );
-        let primary = primary
+        let primary = matches!(
+            action,
+            "Dock:init" | "Dock:connect" | "Dock:check" | "Dock:commit"
+        ) || primary
             || (action == "Run all" && i == 0)
             || (action == "Run + tests" && i == 1)
             || (action == "Git:close-diff" && i == 2)
             || (action == "Git:done" && label.as_ref() == "Done");
-        let git_row = matches!(action, "Git:diff" | "Git:incoming" | "Git:outgoing");
+        let git_row = matches!(
+            action,
+            "Dock:diff" | "Git:diff" | "Git:incoming" | "Git:outgoing"
+        );
         let flat = git_row
             || matches!(
                 action,
                 "Tree:add"
+                    | "Row:menu"
                     | "Collection:tools"
+                    | "Change type"
+                    | "Custom method"
                     | "Choose method"
+                    | "Choose protocol"
                     | "Body type"
                     | "EnvUI:toggle"
                     | "Auth choice"
@@ -341,6 +434,7 @@ impl Client {
                     | "Workspace:open"
                     | "Workspace:clone"
                     | "Workspace:settings"
+                    | "Dock:open"
                     | "Git:changes"
                     | "Git:team"
                     | "Git:toggle"
@@ -377,6 +471,27 @@ impl Client {
                     .on_click(click)
             });
 
+        if action == "Accent color" {
+            let swatch = theme::ACCENTS[i].swatch(light);
+            return wrapper
+                .size(rems(1.875))
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(if active { swatch } else { palette.workspace })
+                .child(
+                    div()
+                        .size(rems(1.4))
+                        .rounded_full()
+                        .bg(swatch)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(if light { 0xffffff } else { 0x101116 }))
+                        .when(active, |d| d.child("✓")),
+                )
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
+        }
         if let Some(content) = self.chrome_button(action, &label, &palette) {
             return wrapper
                 .h(super::chrome::TITLE_CONTROL_SIZE)
@@ -385,37 +500,169 @@ impl Client {
                 })
                 .child(content)
                 .when(!active, |button| {
-                    button.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    let hint = if action == "Search commands" {
+                        "Search commands (Ctrl+K)".into()
+                    } else {
+                        label.clone()
+                    };
+                    button.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
                 });
         }
 
-        if row {
+        if action == "Choose tag"
+            && let Some(picker) = self.picker.as_ref().filter(|p| p.completion.is_none())
+        {
+            let expression = &picker.options[i].1;
+            let (name, source) = if let Some(response) = label.strip_prefix("Response · ") {
+                (response, "Response")
+            } else if let Some(field) = label.strip_prefix("Request · ") {
+                (field, "Request")
+            } else {
+                label.rsplit_once(" · ").unwrap_or((expression, "Built-in"))
+            };
+            let detail = label.clone();
+            return wrapper
+                .w_full()
+                .h(rems(2.))
+                .px_2()
+                .gap_2()
+                .when(active, |d| {
+                    d.child(div().text_color(palette.accent).child("✓"))
+                })
+                .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.secondary_text)
+                        .child(source.to_owned()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx));
+        }
+
+        if action == "Switch request" {
+            let r = &self.data.requests[i];
+            return wrapper
+                .w_full()
+                .px_2()
+                .py_1()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .child(format!("{}  {}", r.request_badge(), r.name)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .truncate()
+                                .child(Workspace::scope(r)),
+                        ),
+                )
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
+        }
+
+        if action == "History" {
+            let entry = &self.data.history[i];
+            return wrapper
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .p_2()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::method(
+                                            entry.request.request_badge(),
+                                            light,
+                                        ))
+                                        .child(sidebar_badge(entry.request.request_badge())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(entry.request.name.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child(entry.context_label()),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div().text_color(palette.secondary_text).child(
+                                        entry
+                                            .response
+                                            .status
+                                            .split_whitespace()
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(palette.muted)
+                                        .child(entry.recorded_label()),
+                                )
+                                .child(format!("{} ms", entry.response.elapsed_ms)),
+                        ),
+                )
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
+        }
+        if sidebar_row {
             let mut content = h_flex().gap_2().w_full().px_2();
             if action == "Select" {
                 let request = &self.data.requests[i];
-                let method = request.method.as_str();
-                let method_label = if method == "DELETE" { "DEL" } else { method };
-                content = content
-                    .child(
-                        div()
-                            .min_w(rems(2.7))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_xs()
-                            .text_color(theme::method(method, light))
-                            .child(method_label.to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(if request.pinned {
-                                format!("★ {}", request.name)
-                            } else {
-                                request.name.clone()
-                            }),
-                    );
-                if let Some(code) = self.sidebar_status(i).and_then(|status| {
+                content = content.child(
+                    div()
+                        .flex_none()
+                        .w(rems(2.3))
+                        .font_family("Consolas")
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::method(request.request_badge(), light))
+                        .child(sidebar_badge(request.request_badge())),
+                );
+                // Let GPUI remeasure the label after flex assigns the remaining width.
+                content = content.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .line_clamp(1)
+                        .text_overflow(gpui::TextOverflow::Truncate("...".into()))
+                        .child(if request.pinned {
+                            format!("★ {}", request.name)
+                        } else {
+                            request.name.clone()
+                        }),
+                );
+                if let Some(code) = self.sidebar_status(i, cx).and_then(|status| {
                     status.split_ascii_whitespace().next().filter(|token| {
                         token.len() == 3 && token.bytes().all(|b| b.is_ascii_digit())
                     })
@@ -428,12 +675,28 @@ impl Client {
                     };
                     content = content.child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_none()
+                            .text_xs()
                             .text_color(color)
                             .child(code.to_owned()),
                     );
                 }
-            } else if action == "Fold" {
+                let hint = format!(
+                    "{} · {}{}",
+                    request.name,
+                    request.kind,
+                    if request.uses_http_method() {
+                        format!(" {}", request.method)
+                    } else {
+                        String::new()
+                    }
+                );
+                return wrapper
+                    .h_full()
+                    .w_full()
+                    .child(content)
+                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
+            } else {
                 let (arrow, name) = label.split_once(' ').unwrap_or(("", label.as_ref()));
                 content = content
                     .child(
@@ -450,22 +713,39 @@ impl Client {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .id(("group-label", i))
+                            .on_click(cx.listener(move |app, event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.click_count() == 2 {
+                                    app.dispatch("Collection:tools", i, window, cx);
+                                    app.dispatch("Tree:rename", 0, window, cx);
+                                } else {
+                                    app.dispatch("Manage:open", i, window, cx);
+                                    app.accessibility.focus_row("Fold", i, window);
+                                }
+                            }))
                             .child(name.to_owned()),
                     );
-            } else {
-                content = content.child(label);
             }
-            return wrapper.h_7().w_full().child(content);
+            return wrapper.h_full().w_full().child(content);
         }
 
         let icon_name = match action {
-            "More" | "Request options" => Some("more"),
+            "Manage:menu" | "Row:menu" | "More" | "Request options" => Some("more"),
             "New" if i == 1 => Some("plus"),
             "Pick tag" if matches!(i, 0..=2 | 9 | 47) => Some("code"),
+            "Find response" => Some("search"),
+            "Expand response" => Some(if self.ui.response_expanded {
+                "restore"
+            } else {
+                "expand"
+            }),
             "Response options" => Some("filter"),
             "Download" => Some("download"),
-            "Close tab" | "Close request" | "Close tool" => Some("close"),
-            "Send options" | "Method list" => Some("chevron-down"),
+            "Tree:apply" => Some("check"),
+            "Tree:cancel" | "Close tab" | "Close request" | "Close tool" => Some("close"),
+            "Send options" => Some("chevron-down"),
             "Pin" => Some("pin"),
             "Filter collection" => Some("filter"),
             "Copy" => Some("copy"),
@@ -478,17 +758,40 @@ impl Client {
         };
         let prompt = match action {
             "Copy" if label.as_ref() == "Copy Base64" => "Copy response as Base64",
+            "Copy" if self.headers => "Copy all response headers",
             "Copy" if self.ui.response_tab == Some("Timeline") => "Copy timeline",
+            "Copy" if self.ui.response_tab == Some("Test Results") => "Copy test results",
+            "Copy" if self.ui.response_tab == Some("Response cookies") => "Copy response cookies",
+            "Copy" if self.transcript && self.ui.response_tab.is_none() => "Copy full transcript",
+            "Find response" => "Find in preview (Ctrl+F)",
+            "Expand response" if self.ui.response_expanded => "Restore split view (Esc)",
+            "Expand response" => "Expand response",
+            "Download" => "Save response to file",
             "Timeline" => "View request timings",
-            "Copy" => "Copy response",
-            "Download" => "Download response",
+            "Copy" => "Copy response body",
             "Pick tag" => "Insert template tag",
+            "Attach" if http::editor_mode(self.data.editor_request()) == "multipart" => {
+                "Append a file to the multipart body"
+            }
+            "Attach" => "Choose a file to replace the body with binary data",
+            "Pin" if active => "Unpin request",
+            "Filter collection" if active => "Show all collections",
+            "Filter collection" => "Search only this collection",
             "Response options" => "Format, filter or preview response",
             "New" => "New request",
             "More" => "More actions",
+            "Row:menu" => "Request actions",
+            "Manage:menu" => "Collection actions",
+            "Tree:apply" => "Apply (Enter)",
+            "Tree:cancel" => "Cancel (Esc)",
             _ => action,
         };
         let display: SharedString = match (action, label.as_ref()) {
+            ("EOF", _) => "Close input (EOF)".into(),
+            ("Dismiss tags", _) => "Cancel".into(),
+            ("Insert expression", _) => "Insert tag".into(),
+            ("Tag page", "Previous tags") => "Previous".into(),
+            ("Tag page", _) => "Next".into(),
             ("Git:branches", text) => text.trim_start_matches("⑂ ").to_owned().into(),
             ("Git:toggle", "Close") => "×".into(),
             ("EnvUI:toggle", "Enabled") => "☑".into(),
@@ -500,6 +803,7 @@ impl Client {
             _ => label.clone(),
         };
         let prefix = match action {
+            "Dock:url" => Some("link"),
             "Send" => Some("send"),
             "Workspace:new" => Some("plus"),
             "Workspace:open" => Some("folder"),
@@ -511,18 +815,54 @@ impl Client {
             "Format body" => Some("code"),
             _ => None,
         };
-        let mut content = h_flex().gap_2();
+        let mut content = h_flex().gap_2().when(
+            active
+                && matches!(
+                    action,
+                    "Workspace:recent"
+                        | "Choose env"
+                        | "Base environment"
+                        | "Choose tag"
+                        | "Pin"
+                        | "Body type"
+                ),
+            |row| row.child(div().text_color(palette.accent).child("✓")),
+        );
+        if matches!(
+            action,
+            "Choose method" | "Choose protocol" | "Custom method"
+        ) {
+            content = content.child(
+                div()
+                    .w(rems(0.8))
+                    .text_color(palette.accent)
+                    .child(if active { "✓" } else { "" }),
+            );
+        }
+        if action == "Dock:github" {
+            content = content.child(
+                gpui::svg()
+                    .path("icons/github.svg")
+                    .size(rems(1.))
+                    .text_color(palette.text),
+            );
+        } else if action == "Dock:gitlab" {
+            content = content.child(gitlab_icon());
+        }
         if let Some(name) = icon_name {
             content = content.child(icon(name));
         } else {
-            if matches!(action, "Git" | "Workspace:clone" | "Git:branches") {
+            if matches!(
+                action,
+                "Git" | "Workspace:clone" | "Git:branches" | "Dock:open" | "Dock:branches"
+            ) {
                 content = content.child(branch_icon(palette.text));
             }
             if let Some(name) = prefix {
                 content = content.child(icon(name));
             }
             if action == "SelectTab" {
-                let method = &self.data.requests[i].method;
+                let method = self.data.requests[i].request_badge();
                 content = content.child(
                     div()
                         .max_w(px(56.))
@@ -530,10 +870,12 @@ impl Client {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::method(method, light))
-                        .child(method.clone()),
+                        .child(method.to_owned()),
                 );
             }
-            content = if git_row && let Some((method, name)) = display.split_once("   ") {
+            content = if action == "Protocol" && i == 0 && label.as_ref() == "HTTP" {
+                content
+            } else if git_row && let Some((method, name)) = display.split_once("   ") {
                 content
                     .flex_1()
                     .min_w_0()
@@ -546,12 +888,43 @@ impl Client {
                             .child(method.to_owned()),
                     )
                     .child(div().flex_1().truncate().child(name.to_owned()))
+            } else if matches!(
+                action,
+                "Dock:open"
+                    | "Dock:checkout"
+                    | "Dock:branches"
+                    | "Dock:branch"
+                    | "Dock:select-branch"
+                    | "Collection:repository"
+            ) {
+                content
+                    .min_w_0()
+                    .child(div().min_w_0().truncate().child(display))
             } else if matches!(action, "SelectTab" | "Tool") {
                 content.child(div().max_w(px(148.)).truncate().child(display))
             } else {
                 content.child(display)
             };
-            if matches!(action, "Mode" | "Auth types" | "Auth mode") {
+            if action == "Protocol" && i == 0 && self.data.editor_request().uses_http_method() {
+                let method = self.fields[8].read(cx).value();
+                content = content.child(
+                    div()
+                        .max_w(rems(5.))
+                        .whitespace_normal()
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_color(theme::method(&method, light))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if method.is_empty() {
+                            "Method".into()
+                        } else {
+                            method
+                        }),
+                );
+            }
+            if (action == "Protocol" && i == 0)
+                || matches!(action, "Mode" | "Auth types" | "Auth mode")
+            {
                 content = content.child(icon("chevron-down").text_color(palette.muted));
             }
             if label.as_ref() == "Headers" && matches!(action, "Tab" | "Raw headers") {

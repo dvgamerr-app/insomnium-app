@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod accessibility;
 mod api_diff;
+mod appearance;
 mod asap;
 mod audio;
 mod auth;
@@ -10,10 +11,20 @@ mod chrome;
 mod clipboard;
 mod clone_chooser;
 mod code_editor;
+mod home;
+mod home_index;
+mod home_view;
+mod request_network;
+mod script_guide;
+mod startup;
+mod storage_settings;
+use code_editor::Syntax;
 mod collection;
 mod collection_auth;
 mod collection_ui;
+mod collection_variables;
 mod controls;
+mod cookie_view;
 mod environment_import;
 use controls::ReportView;
 mod cookies;
@@ -23,6 +34,8 @@ mod environment_view;
 mod file_identity;
 mod files;
 mod git;
+mod git_daily;
+mod git_dock;
 mod git_ops;
 mod git_repos;
 mod git_ui;
@@ -96,7 +109,7 @@ fn row_kind(panel: usize, request: &Request) -> Option<RowKind> {
     match panel {
         0 if request.kind == "HTTP" && http::editor_mode(request) == "form" => Some(RowKind::Form),
         1 => Some(RowKind::Headers),
-        2 if matches!(request.kind.as_str(), "HTTP" | "GraphQL") => Some(RowKind::Query),
+        2 if request.has_query_rows() => Some(RowKind::Query),
         _ => None,
     }
 }
@@ -309,7 +322,11 @@ impl BackgroundOwner {
     fn is_current(&self, app: &Client, cx: &App) -> bool {
         self.matches(app, app.data.editor_request())
             && self.credentials_current(app, cx)
-            && app.fields[2].read(cx).value().as_str() == self.query
+            && app
+                .data
+                .editor_request()
+                .query_change(&app.fields[2].read(cx).value())
+                .is_none()
             && app.fields[7].read(cx).value().as_str() == self.folder
             && app.fields[8].read(cx).value().as_str() == self.method
             && app.fields[9].read(cx).value().as_str() == self.url
@@ -356,7 +373,7 @@ impl Render for RequestList {
         uniform_list("requests", count, move |range, _, cx| {
             client
                 .update(cx, |app, cx| {
-                    let palette = theme::Palette::new(app.data.preferences.light, app.data.preferences.nocturne);
+                    let palette = theme::Palette::new(&app.data.preferences);
                     let request_visible = app.request_visible();
                     app.sidebar.rows[range]
                         .iter()
@@ -640,6 +657,7 @@ impl Client {
             request_list: {
                 let client = cx.weak_entity();
                 cx.new(|_| RequestList {
+                    edge_scroll: None,
                     client,
                     scroll: Default::default(),
                     state: Default::default(),
@@ -749,11 +767,7 @@ impl Client {
         app
     }
     fn theme(&self, window: &mut Window, cx: &mut Context<Self>) {
-        theme::apply(
-            self.data.preferences.light,
-            self.data.preferences.nocturne,
-            cx,
-        );
+        theme::apply(&self.data.preferences, cx);
         code_editor::apply_theme(cx);
         window.refresh()
     }
@@ -3095,6 +3109,7 @@ impl Client {
             *split = current
                 .saturating_add_signed(if action == "Wider" { 5 } else { -5 })
                 .clamp(30, 70);
+            self.schedule_save(cx);
             return Ok(());
         }
         if action == "Cancel" {
@@ -4554,7 +4569,7 @@ impl Client {
                         RowKind::Form => &r.body,
                     };
                     self.fields[self.panel]
-                        .update(cx, |s, cx| s.set_value(raw.clone(), window, cx));
+                        .update(cx, |s, cx| s.set_value(kind.bulk_text(raw), window, cx));
                 }
                 if action == "Toggle row" {
                     self.message =
@@ -4717,56 +4732,34 @@ impl Client {
                     "Review the backup. Save normally or choose Repair for a corrupt file."
                 }.into()
             }
-            "Delete" => {
-                let removed = self.data.requests.remove(selected);
-                self.sidebar.invalidate();
-                self.data.detach_history(|id| id == removed.id);
-                self.data.preferences.tabs.retain(|id| id != &removed.id);
-                self.schema_cache.remove(&removed.id);
-                self.grpc_session.retire(&removed.id);
-                self.data.tokens.remove(&removed.id);
-                self.data.preferences.socket_messages.remove(&removed.id);
-                self.data
-                    .preferences
-                    .socket_message_names
-                    .remove(&removed.id);
-                if !self
-                    .data
-                    .requests
-                    .iter()
-                    .any(|r| r.collection == removed.collection)
-                {
-                    self.ui
-                        .tools
-                        .retain(|t| t.tool != Tool::Manage || t.name != removed.collection);
-                    if self.ui.environment_collection.as_deref() == Some(&removed.collection) {
-                        self.ui.environment_collection = None;
-                    }
-                    self.data.retire_collection(&removed.collection);
-                    cookies::clear_collection(&removed.collection)
+            "Delete" => self.remove_request(selected, window, cx)?,
+            "Choose protocol" => {
+                let kind = *navigation::PROTOCOLS.get(index).ok_or("Unknown protocol")?;
+                if kind == r.kind {
+                    return Ok(());
                 }
-                self.request_scripts.remove(&removed.id);
-                self.signing.remove(&removed.id);
-                self.network.requests.remove(&removed.id);
-                self.load_surviving_editor(selected, window, cx);
-                self.message = "Removed from the collection".into()
-            }
-            "Protocol" => {
                 self.sidebar.invalidate();
                 self.row_mode = false;
                 self.row = None;
                 self.recalled = None;
                 self.grpc_session.retire(&r.id);
-                r.kind = match r.kind.as_str() {
-                    "HTTP" => "GraphQL",
-                    "GraphQL" => "WebSocket",
-                    "WebSocket" => "SSE",
-                    "SSE" => "gRPC",
-                    _ => "HTTP",
-                }
-                .into();
+                r.kind = kind.into();
                 self.fields[2].update(cx, |input, cx| {
-                    input.set_placeholder(query_hint(&r.kind), window, cx)
+                    let pairs = row_kind(2, r).is_some();
+                    input.set_placeholder(query_hint(&r.kind), window, cx);
+                    input.set_highlighter(
+                        if pairs { Syntax::Pairs } else { Syntax::Text }.language(),
+                        cx,
+                    );
+                    input.set_value(
+                        if pairs {
+                            RowKind::Query.bulk_text(&r.query)
+                        } else {
+                            r.query.clone()
+                        },
+                        window,
+                        cx,
+                    );
                 });
             }
             "Body type" => {
@@ -5212,21 +5205,26 @@ impl Client {
                     candidate.append_import(transfer::har_history(&source, &cancel)?)?;
                     Ok::<_, String>(candidate)
                 });
-                cx.spawn(async move|this,cx|{
-                    let result=task.await;
-                    let _=this.update(cx,|app,cx|{
-                        let Some(cancelled)=app.finish_job(&stop) else{return};
-                        app.message=match result{
-                            _ if cancelled=>"Cancelled".into(),
-                            Err(e)=>e,
-                            Ok(candidate)=>{
-                                app.har_review=Some((candidate,base));app.review_page(0);app.confirm=Some(action);
-                                "Review the HAR requests and history. Click HAR + history again to add.".into()
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |app, cx| {
+                        let Some(cancelled) = app.finish_job(&stop) else {
+                            return;
+                        };
+                        app.message = match result {
+                            _ if cancelled => "Cancelled".into(),
+                            Err(e) => e,
+                            Ok(candidate) => {
+                                app.har_review = Some((candidate, base));
+                                app.review_page(0);
+                                app.confirm = Some(action);
+                                "Review the HAR, then choose Add requests and history.".into()
                             }
                         };
                         cx.notify();
                     });
-                }).detach();
+                })
+                .detach();
             }
             "Import env" | "Env destination" | "Env changes" | "Env policy" | "Env apply"
             | "Env undo" | "Env cancel" | "Env previous" | "Env next" => {
@@ -5253,28 +5251,34 @@ impl Client {
                         let items = transfer::import(&cancel, &source);
                         (source, items)
                     });
-                    cx.spawn(async move|this,cx|{
-                        let (source,result)=task.await;
-                        let _=this.update(cx,|app,cx|{
-                            let Some(cancelled)=app.finish_job(&running) else{return};
-                            app.message=if cancelled{
+                    cx.spawn(async move |this, cx| {
+                        let (source, result) = task.await;
+                        let _ = this.update(cx, |app, cx| {
+                            let Some(cancelled) = app.finish_job(&running) else {
+                                return;
+                            };
+                            app.message = if cancelled {
                                 "Cancelled".into()
-                            }else if app.data.editor_request().id!=owner || app.fields[index]!=field || field.read(cx).value().as_ref()!=source {
+                            } else if app.data.editor_request().id != owner
+                                || app.fields[index] != field
+                                || field.read(cx).value().as_ref() != source
+                            {
                                 "Import source changed. Review again.".into()
-                            }else{
+                            } else {
                                 match result {
-                                    Err(error)=>error,
-                                    Ok(items)=>{
-                                        app.pending=Some((source,items));
+                                    Err(error) => error,
+                                    Ok(items) => {
+                                        app.pending = Some((source, items));
                                         app.review_page(0);
-                                        app.confirm=Some(action);
-                                        "Review the list and click import again to add these requests.".into()
+                                        app.confirm = Some(action);
+                                        "Review the list, then choose Import requests.".into()
                                     }
                                 }
                             };
                             cx.notify();
                         });
-                    }).detach();
+                    })
+                    .detach();
                     return Ok(());
                 };
                 let first = self.data.requests.len();
@@ -5603,7 +5607,7 @@ impl Client {
                     || (self.panel == 5 && self.env_review.is_some())
             }
             "Fold" | "Narrower" | "Wider" | "History panel" | "Console" | "Search commands"
-            | "Response options" | "Download" => true,
+            | "Response options" | "Download" | "Expand response" | "Find response" => true,
             "Pause view" | "Follow" | "Text" | "JSON" | "Binary" | "Ping" | "Close WS" => active,
             "Commit" | "EOF" => active && !self.grpc_eof,
             "Recall" | "Store message" | "Duplicate message" | "Update message"
@@ -5867,8 +5871,7 @@ impl Render for Client {
         // The outer editor scrolls when space runs out. Nested lists must retain a viewport.
         let nested = |pane, id| self.accessibility.pane(pane, id, cx).flex_shrink_0();
         let line = || h_flex().gap_1().w_full();
-        let palette =
-            theme::Palette::new(self.data.preferences.light, self.data.preferences.nocturne);
+        let palette = theme::Palette::new(&self.data.preferences);
         let caption = |name: &'static str| div().text_xs().text_color(palette.muted).child(name);
         let key = |name: &'static str| self.button(name, 0, name, false, cx);
         let reveal = |button: Stateful<Div>, group: &'static str| {
@@ -5878,7 +5881,11 @@ impl Render for Client {
                 .in_focus(|s| s.opacity(1.))
         };
         let drawer = |name| self.ui.drawer == Some(name);
-        let tabs = self.tab_strip(&palette, cx);
+        let tabs = if tool == Some(Tool::Home) {
+            div()
+        } else {
+            self.tab_strip(&palette, cx)
+        };
         let tags = |field: usize, label: &'static str| {
             self.button(
                 "Pick tag",
@@ -5888,74 +5895,133 @@ impl Render for Client {
                 cx,
             )
         };
-        let sidebar_width = (width * 0.216).clamp(210., 345.);
-        let sidebar = v_flex()
+        let sidebar_width = self
+            .startup
+            .sidebar_width
+            .map(f32::from)
+            .unwrap_or_else(|| (width * 0.216).clamp(220., 280.));
+        let compact_settings = tool == Some(Tool::Settings) && self.settings_compact(window);
+        let sidebar = if tool == Some(Tool::Home) {
+            self.home_sidebar(cx)
+        } else if tool == Some(Tool::Settings) {
+            if compact_settings {
+                div()
+            } else {
+                self.settings_sidebar(cx)
+            }
+        } else if tool == Some(Tool::History) {
+            self.history_view(&palette, cx)
+        } else {
+            v_flex()
+                .size_full()
+                .px_2()
+                .gap_2()
+                .child(
+                    self.button("Home", 0, "← Home", false, cx)
+                        .mt_1()
+                        .w_full()
+                        .justify_start()
+                        .border_0()
+                        .text_color(palette.secondary_text),
+                )
+                .child(
+                    line()
+                        .px_2()
+                        .h(rems(2.25))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Collections"),
+                        )
+                        .child(self.button("Collection:menu", 0, "＋", false, cx)),
+                )
+                .when(self.recovering, |d| {
+                    d.child(
+                        line()
+                            .flex_wrap()
+                            .child(key("Restore backup"))
+                            .child(key("Repair")),
+                    )
+                })
+                .child(
+                    line()
+                        .px_1()
+                        .child(div().flex_1().min_w_0().child(field(19)))
+                        .when(
+                            !self.sidebar.single_collection || self.only_collection,
+                            |d| {
+                                d.child(self.button(
+                                    "Filter collection",
+                                    0,
+                                    if self.only_collection {
+                                        "Current"
+                                    } else {
+                                        "All"
+                                    },
+                                    self.only_collection,
+                                    cx,
+                                ))
+                            },
+                        ),
+                )
+                .when(
+                    self.sidebar.searching()
+                        || self.only_collection
+                        || self.data.requests.is_empty(),
+                    |d| d.child(self.sidebar_search_status(&palette, cx)),
+                )
+                .child(requests)
+                .child(
+                    line()
+                        .border_t_1()
+                        .border_color(palette.divider)
+                        .py_1()
+                        .child(self.button(
+                            "History panel",
+                            0,
+                            "History",
+                            tool == Some(Tool::History),
+                            cx,
+                        )),
+                )
+        };
+        let sidebar = div()
             .w(px(sidebar_width))
             .h_full()
             .flex_none()
+            .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.divider)
-            .bg(palette.sidebar)
-            .px_1()
-            .gap_2()
+            .relative()
+            .child(sidebar)
             .child(
-                line()
-                    .px_2()
-                    .mt_2()
-                    .h(rems(2.25))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Collections"),
-                    )
-                    .child(self.button("Collection:menu", 0, "＋", false, cx)),
-            )
-            .when(self.recovering, |d| {
-                d.child(
-                    line()
-                        .flex_wrap()
-                        .child(key("Restore backup"))
-                        .child(key("Repair")),
-                )
-            })
-            .child(
-                line()
-                    .px_1()
-                    .child(div().flex_1().min_w_0().child(field(19)))
-                    .when(
-                        !self.sidebar.single_collection || self.only_collection,
-                        |d| {
-                            d.child(self.button(
-                                "Filter collection",
-                                0,
-                                if self.only_collection {
-                                    "Current"
-                                } else {
-                                    "All"
-                                },
-                                self.only_collection,
-                                cx,
-                            ))
-                        },
+                div()
+                    .id("sidebar-resize")
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(5.))
+                    .cursor_col_resize()
+                    .hover(|d| d.bg(palette.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 2 {
+                                app.startup.sidebar_width = None;
+                                app.save_sidebar_width();
+                            } else {
+                                app.home.resizing = true;
+                            }
+                            cx.notify();
+                        }),
                     ),
-            )
-            .child(requests)
-            .child(
-                line()
-                    .border_t_1()
-                    .border_color(palette.divider)
-                    .py_1()
-                    .child(self.button(
-                        "History panel",
-                        0,
-                        "History",
-                        tool == Some(Tool::History),
-                        cx,
-                    )),
             );
-        let controls = request_view.then(|| {
+        let expanded = self.ui.response_expanded && show_result;
+        let controls = (request_view && !expanded).then(|| {
             line()
                 .group("url-tools")
                 .flex_none()
@@ -6679,19 +6745,25 @@ _=>div().size_full().child(v_flex().w_full()
                 app.dispatch(action, 0, window, cx);
             }))
             .flex_shrink_0()
-            .when(narrow, |d| d.h(px(3.)).w_full().cursor_row_resize())
-            .when(!narrow, |d| d.w(px(3.)).h_full().cursor_col_resize())
-            .bg(if self.resizing {
-                palette.accent
-            } else {
-                palette.divider
-            })
+            .when(narrow, |d| d.h(px(9.)).w_full().cursor_row_resize())
+            .when(!narrow, |d| d.w(px(9.)).h_full().cursor_col_resize())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .bg(palette.divider)
+                    .when(narrow, |d| d.h(px(1.)).w_full())
+                    .when(!narrow, |d| d.w(px(1.)).h_full()),
+            )
+            .when(self.resizing, |d| d.bg(palette.accent))
             .hover(|d| d.bg(palette.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, event: &MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
                         app.data.preferences.split = 50;
+                        app.schedule_save(cx);
                         app.resizing = false
                     } else {
                         app.resizing = true
@@ -6945,49 +7017,16 @@ _=>div().size_full().child(v_flex().w_full()
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .child(sidebar)
+                    .when(!expanded && !compact_settings, |d| d.child(sidebar))
                     .map(|d| {
                         d.child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
-                                .child(tabs)
+                                .when(tool != Some(Tool::Home), |d| d.child(tabs))
                                 .when(tool == Some(Tool::Manage), |d| {
-                                    d.child(
-                                        h_flex()
-                                            .px_3()
-                                            .py_2()
-                                            .gap_2()
-                                            .flex_none()
-                                            .flex_wrap()
-                                            .border_b_1()
-                                            .border_color(palette.divider)
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(r.collection.clone()),
-                                            )
-                                            .children(
-                                                [
-                                                    "General",
-                                                    "Authentication",
-                                                    "Variables",
-                                                    "Cookies",
-                                                ]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, label)| {
-                                                    self.button(
-                                                        "Manage section",
-                                                        i,
-                                                        label,
-                                                        self.ui.manage_section == i,
-                                                        cx,
-                                                    )
-                                                }),
-                                            ),
-                                    )
+                                    d.child(self.manage_header(&palette, cx))
                                 })
                                 .children(controls)
                                 .child(
@@ -7005,12 +7044,20 @@ _=>div().size_full().child(v_flex().w_full()
                                             .absolute()
                                             .size_full(),
                                         )
-                                        .child(editor.when(narrow && show_result, |d| {
-                                            d.h(relative(fraction))
-                                        }))
+                                        .when(
+                                            !expanded
+                                                && (tool != Some(Tool::History) || !show_result),
+                                            |d| {
+                                                d.child(editor.when(narrow && show_result, |d| {
+                                                    d.h(relative(fraction))
+                                                }))
+                                            },
+                                        )
                                         .when_some(result, |d, result| {
-                                            d.child(divider)
-                                                .child(result.when(narrow, |d| d.w_full()))
+                                            d.when(!expanded && tool != Some(Tool::History), |d| {
+                                                d.child(divider)
+                                            })
+                                            .child(result.when(narrow, |d| d.w_full()))
                                         }),
                                 ),
                         )
@@ -7051,6 +7098,14 @@ _=>div().size_full().child(v_flex().w_full()
                     .child(
                         self.accessibility
                             .status(&self.message)
+                            .id("status-detail")
+                            .when(!self.message.is_empty(), |d| {
+                                let message = self.message.clone();
+                                d.tooltip(move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(message.clone())
+                                        .build(window, cx)
+                                })
+                            })
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -7069,6 +7124,7 @@ _=>div().size_full().child(v_flex().w_full()
             .children(self.global_popover(cx))
             .children(self.tab_menu(cx))
             .children(self.tree_overlay(&palette, window, cx))
+            .children(self.git_dock(cx))
             .children(self.dialog_layer(&palette, cx));
         workspace
     }
@@ -7087,6 +7143,7 @@ fn main() {
     #[cfg(not(insomnium_warp))]
     drop(renderer);
     Application::new()
+        .with_assets(gpui_component_assets::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
             cx.bind_keys([KeyBinding::new("tab",NextControl,Some("Input")), KeyBinding::new("shift-tab",PreviousControl,Some("Input"))]);

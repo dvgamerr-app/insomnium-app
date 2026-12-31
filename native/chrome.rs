@@ -116,7 +116,7 @@ fn caption_control(
 impl Client {
     pub(super) fn topbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let preferences = &self.data.preferences;
-        let palette = theme::Palette::new(preferences.light, preferences.nocturne);
+        let palette = theme::Palette::new(preferences);
         let environment = self.context_environment();
         let maximized = window.is_maximized();
         let compact = window.viewport_size().width < window.rem_size() * 55.;
@@ -151,6 +151,13 @@ impl Client {
             .flex_shrink()
             .min_w(rems(4.));
         let panel = self.title_menu(&palette, cx);
+        let focused = self.accessibility.focused_command();
+        let focus_name = |text: String| {
+            menu_anchor(
+                popover_panel(&palette).p_2().max_w(rems(25.)).child(text),
+                Corner::TopLeft,
+            )
+        };
         let (menu, workspace, environment) = match panel {
             Some((panel, "Insomnium menu")) => (
                 menu.child(menu_anchor(panel, Corner::TopLeft)),
@@ -167,7 +174,24 @@ impl Client {
                 workspace,
                 environment.child(menu_anchor(panel, Corner::TopLeft)),
             ),
-            None => (menu, workspace, environment),
+            None => (
+                menu,
+                workspace.when(focused == Some(("Workspace switch", 0)), |d| {
+                    d.child(focus_name(name.to_owned()))
+                }),
+                environment.when(focused == Some(("Environment switch", 0)), |d| {
+                    let env = self.context_environment();
+                    d.child(focus_name(format!(
+                        "{} · {}",
+                        self.context_collection(),
+                        if env.is_empty() {
+                            "Base environment"
+                        } else {
+                            env
+                        }
+                    )))
+                }),
+            ),
         };
         let drag = div()
             .id("titlebar-drag")
@@ -213,20 +237,26 @@ impl Client {
             .border_color(palette.divider)
             .pl(spacing)
             .child(menu.group("brand"))
-            .child(div().px(spacing).child(divider(&palette)))
-            .child(workspace)
-            .child(div().px(spacing).child(divider(&palette)))
-            .child(environment)
+            .when(self.ui.active_tool != Some(navigation::Tool::Home), |d| {
+                d.child(div().px(spacing).child(divider(&palette)))
+                    .child(workspace)
+                    .child(div().px(spacing).child(divider(&palette)))
+                    .child(environment)
+            })
             .child(drag)
             .child(
                 self.button(
                     "Search commands",
                     0,
-                    "Search commands (Ctrl+K)",
+                    if compact_search {
+                        "Search"
+                    } else {
+                        "Search commands (Ctrl+K)"
+                    },
                     self.ui.drawer == Some("Search commands"),
                     cx,
                 )
-                .w(rems(if compact_search { 5.5 } else { 11.625 }))
+                .w(rems(if compact_search { 5.5 } else { 14.5 }))
                 .min_w(rems(3.))
                 .flex_shrink()
                 .overflow_hidden()
@@ -294,7 +324,7 @@ impl Client {
             return None;
         };
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let layer =
             div()
                 .absolute()
@@ -400,6 +430,12 @@ impl Client {
                 .w(rems(16.))
                 .child(heading("Environments"))
                 .child(
+                    div()
+                        .px_2()
+                        .text_sm()
+                        .child(self.context_collection().to_owned()),
+                )
+                .child(
                     v_flex()
                         .id("environment-switch-names")
                         .max_h(rems(14.))
@@ -454,13 +490,13 @@ impl Client {
                         },
                     )))
                 })
-                .child(
-                    div()
-                        .min_w_0()
-                        .max_w(rems(12.))
-                        .truncate()
-                        .child(label.clone()),
-                )
+                .child(div().min_w_0().max_w(rems(12.)).truncate().child(
+                    if action == "Environment switch" && !self.context_collection().is_empty() {
+                        format!("{} · {}", label, self.context_collection()).into()
+                    } else {
+                        label.clone()
+                    },
+                ))
                 .child(controls::icon("chevron-down").flex_none()),
             "Search commands" => row
                 .flex_1()
@@ -473,7 +509,11 @@ impl Client {
                         .flex_1()
                         .truncate()
                         .text_size(rems(0.95))
-                        .child("Search"),
+                        .child(if label.as_ref() == "Search" {
+                            "Search"
+                        } else {
+                            "Search commands"
+                        }),
                 ),
             "Settings" => row
                 .size(TITLE_CONTROL_SIZE)

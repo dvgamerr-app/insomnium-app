@@ -85,7 +85,12 @@ pub(super) struct Ui {
     pub(super) drawer: Option<&'static str>,
     pub(super) search: Option<Entity<InputState>>,
     pub(super) renaming: Option<(&'static str, Entity<InputState>)>,
+    pub(super) custom_method: Option<Entity<InputState>>,
+    pub(super) import_section: usize,
+    pub(super) script_topic: usize,
     pub(super) test_result: Option<String>,
+    pub(super) response_expanded: bool,
+    pub(super) filter_applied: bool,
     pub(super) response_tab: Option<&'static str>,
     pub(super) messages: VecDeque<String>,
 }
@@ -132,9 +137,17 @@ impl Client {
     }
     pub(super) fn restore_request_result(&mut self) {
         if let Some(saved) = self.ui.request_result.take() {
+            if self.pending.is_some() || self.har_review.is_some() {
+                self.pending = None;
+                self.har_review = None;
+                if matches!(self.confirm, Some("Import" | "HAR + history")) {
+                    self.confirm = None;
+                }
+            }
             self.response = saved.response;
             self.response_source = saved.source;
             self.formatted = saved.formatted;
+            self.ui.filter_applied = saved.filtered;
             self.headers = saved.headers;
             self.transcript = saved.transcript;
             self.ui.response_tab = saved.tab;
@@ -155,15 +168,16 @@ impl Client {
             self.git_ui.visible = false;
         }
         let name = if tool == Tool::Manage {
-            self.data.editor_request().collection.clone()
+            self.ui.collection.clone()
         } else {
             String::new()
         };
-        if !self
-            .ui
-            .tools
-            .iter()
-            .any(|t| t.tool == tool && t.name == name)
+        if tool != Tool::Home
+            && !self
+                .ui
+                .tools
+                .iter()
+                .any(|t| t.tool == tool && t.name == name)
         {
             self.ui.tools.push(tabs::OpenTool {
                 tool,
@@ -174,6 +188,10 @@ impl Client {
         }
         if tool == Tool::Environment {
             self.ui.environment_collection = Some(self.ui.collection.clone());
+        }
+        self.ui.response_expanded = false;
+        if self.ui.active_tool == Some(Tool::Home) {
+            self.home.return_from = Some(tool);
         }
         self.ui.active_tool = Some(tool);
         self.ui.drawer = None;
@@ -237,7 +255,44 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.save_workspace_draft(cx);
+        if action.starts_with("Dock:")
+            || action == "Workspace:connect"
+            || (!self.git_ui.dock.is_empty()
+                && matches!(
+                    action,
+                    "Collection:account"
+                        | "Collection:another"
+                        | "Collection:repository"
+                        | "Collection:search"
+                        | "Collection:page"
+                ))
+        {
+            return self.dock_action(action, index, window, cx);
+        }
+        if !self.git_ui.dock.is_empty() && action != "Cancel" && action != "Collection:browse" {
+            self.close_git_dock();
+        }
+        self.save_workspace_draft();
+        if self.ui.active_tool == Some(Tool::Home) && action == "Close tab" {
+            if self.home.take_menu().is_none() {
+                self.return_to_request();
+            }
+            return Ok(());
+        }
+        if self.ui.active_tool == Some(Tool::Manage)
+            && self.ui.manage_section == 2
+            && !action.starts_with("Var:")
+            && !matches!(
+                action,
+                "Cancel" | "Dismiss panel" | "Tree:cancel" | "Tree:apply"
+            )
+        {
+            self.apply_variable(window, cx)?;
+            self.check_bulk_variables(cx)?;
+        }
+        if action == "Home" || action.starts_with("Home:") {
+            return self.home_action(action, index, window, cx);
+        }
         if matches!(
             action,
             "Send" | "Send raw query" | "Duplicate" | "Delete" | "Open URL" | "Request options"
@@ -506,8 +561,10 @@ impl Client {
         }
 
         match action {
-            "Search commands" | "Send options" | "Request options" | "Method list"
-            | "Response options" | "Download" | "Mode" | "Choose method" => {
+            "Search commands" | "Send options" | "Request options" | "Import files"
+            | "Protocol" | "Change type" | "Custom method" | "Apply method"
+            | "Response options" | "Download" | "Mode" | "Choose method" | "Script examples"
+            | "Script help" | "Script topic" => {
                 if !self.command_enabled(action, index) {
                     return Err(if self.dialog {
                         "Finish or cancel the Windows file dialog.".into()
@@ -740,7 +797,17 @@ impl Client {
         ) {
             self.ui.runner_picker = None;
         }
+        if matches!(
+            action,
+            "Select" | "SelectTab" | "New" | "Duplicate" | "Send" | "Send raw query"
+        ) && self.request_visible()
+        {
+            self.note_request();
+        }
         self.after_action(action, window, cx);
+        if action == "New" && self.request_visible() {
+            self.start_name(window, cx);
+        }
         if matches!(
             action,
             "Tab" | "Select" | "SelectTab" | "History" | "New" | "Open" | "Git:toggle" | "Git:diff"
@@ -751,7 +818,7 @@ impl Client {
         }
         if matches!(
             action,
-            "Tab" | "Select" | "SelectTab" | "Close tab" | "Body type"
+            "Tab" | "Select" | "SelectTab" | "Close tab" | "Body type" | "Choose protocol"
         ) {
             self.ui.drawer = None;
         }

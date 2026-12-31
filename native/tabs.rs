@@ -36,13 +36,14 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let draft = Self::editor(
-            6,
-            &self.fields[6].read(cx).value(),
-            "Request name",
-            window,
-            cx,
-        );
+        let name = self
+            .tree
+            .rename_id
+            .as_ref()
+            .and_then(|id| self.data.requests.iter().find(|r| &r.id == id))
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| self.fields[6].read(cx).value().to_string());
+        let draft = Self::editor(6, &name, "Request name", window, cx);
         self.ui.drawer = None;
         self.ui.renaming = Some((source, draft.clone()));
         cx.subscribe_in(&draft, window, |app, field, event, window, cx| {
@@ -78,11 +79,21 @@ impl Client {
         let Some((_, draft)) = self.ui.renaming.take() else {
             return;
         };
+        let target = self.tree.rename_id.take();
         if save {
             let text = draft.read(cx).value();
             let name = text.trim();
             if let Err(error) = collection::valid_name(name) {
                 self.message = error;
+            } else if let Some(id) = target
+                && id != self.data.editor_request().id
+            {
+                if let Some(r) = self.data.requests.iter_mut().find(|r| r.id == id) {
+                    r.name = name.into();
+                    self.invalidate_palette();
+                    self.sidebar.invalidate();
+                    self.schedule_save(cx);
+                }
             } else if name != self.fields[6].read(cx).value().as_str() {
                 self.fields[6].update(cx, |s, cx| s.set_value(name.to_owned(), window, cx));
                 self.capture(cx);
@@ -108,12 +119,14 @@ impl Client {
     pub(super) fn tool_index(&self) -> Option<usize> {
         let active = self.ui.active_tool?;
         self.ui.tools.iter().position(|t| {
-            t.tool == active
-                && (active != Tool::Manage || t.name == self.data.editor_request().collection)
+            t.tool == active && (active != Tool::Manage || t.name == self.ui.collection)
         })
     }
 
     pub(super) fn track_tab(&mut self) {
+        if self.ui.active_tool == Some(Tool::Home) {
+            return;
+        }
         let selected = self.data.editor_request();
         let active = if let Some(i) = self.tool_index() {
             let t = &mut self.ui.tools[i];
@@ -210,6 +223,7 @@ impl Client {
             .ok_or("Tab is no longer open")?
             .clone();
         let current = self.tool_index() == Some(index);
+        let return_home = self.home.return_from == Some(t.tool);
         self.ui.drawer = None;
         if action == "Tool" {
             if current {
@@ -224,21 +238,10 @@ impl Client {
                 return self.navigate("Settings section", self.ui.settings_section, window, cx);
             }
             if t.tool == Tool::Manage {
-                let folder = t.scope.as_deref().filter(|scope| {
-                    if !scope
-                        .split_once('/')
-                        .is_some_and(|(name, folder)| name == t.name && !folder.is_empty())
-                    {
-                        return false;
-                    }
-                    self.data.requests.iter().any(|request| {
-                        let path = Workspace::scope(request);
-                        path == *scope
-                            || path
-                                .strip_prefix(scope)
-                                .is_some_and(|tail| tail.starts_with('/'))
-                    })
-                });
+                let folder = t
+                    .scope
+                    .as_deref()
+                    .filter(|s| !s.ends_with('/') && self.data.group_target(s).is_ok());
                 return self.manage_collection(&t.name, t.section, folder, window, cx);
             }
             if t.tool == Tool::Workspace {
@@ -246,6 +249,13 @@ impl Client {
             }
             let (cmd, i) = t.tool.action();
             return self.navigate(cmd, i, window, cx);
+        }
+        if t.tool == Tool::Settings && self.settings_pending(cx) {
+            if !current {
+                self.navigate("Tool", index, window, cx)?;
+            }
+            self.settings_confirm_close();
+            return Ok(());
         }
         if t.tool == Tool::Runner && self.ui.runner_action.is_some() {
             return Err("Finish or cancel the run first".into());
@@ -272,6 +282,9 @@ impl Client {
         if t.tool == Tool::Workspace {
             self.forget_workspace_draft();
         }
+        if current && return_home {
+            return self.show_home(window, cx);
+        }
         if current {
             self.resume_tab(window, cx)?;
         }
@@ -286,21 +299,39 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.check_auth_switch(cx)?;
-        if let Some(scope) = scope {
-            self.target_group(scope, window, cx)?;
-        } else if self.data.editor_request().collection != name {
+        self.capture(cx);
+        let path = scope
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{name}/"));
+        self.data.group_target(&path)?;
+        if !self.data.library.empty_collections.contains(name)
+            && self.data.editor_request().collection != name
+        {
             self.collection_switch(name, window, cx)?;
         }
-        if self.data.editor_request().collection != name {
-            return Err("Could not open this collection".into());
+        if let Some(scope) = scope
+            && self.data.requests.iter().any(|r| {
+                let path = Workspace::scope(r);
+                path == scope || path.strip_prefix(scope).is_some_and(|s| s.starts_with('/'))
+            })
+        {
+            self.target_group(scope, window, cx)?;
         }
-        self.collection_action("Collection:manage", 0, window, cx)?;
-        if let Some(scope) = scope {
-            self.edit_scope(scope.to_owned(), window, cx);
+        if self.ui.collection != name {
+            self.ui.collection = name.into();
+            self.bind_environment(window, cx);
         }
+        self.edit_scope(path, window, cx);
         self.auth_ui = Default::default();
-        self.ui.manage_section = section;
+        self.ui.manage_section = if scope.is_some() && !matches!(section, 0 | 2) {
+            2
+        } else {
+            section
+        };
         self.show_tool(Tool::Manage);
+        if self.ui.manage_section == 1 {
+            self.open_auth_editor(window, cx)?;
+        }
         Ok(())
     }
     pub(super) fn tab_strip(&self, palette: &theme::Palette, cx: &Context<Self>) -> Div {
@@ -387,7 +418,7 @@ impl Client {
                     .enumerate()
                     .map(|(i, t)| tab("Tool", "Close tool", i, t.label(), active == Some(i))),
             );
-        let runner_open = self.ui.tools.iter().any(|tool| tool.tool == Tool::Runner);
+
         h_flex()
             .w_full()
             .flex_none()
@@ -407,13 +438,6 @@ impl Client {
                                 Corner::TopRight,
                             ))
                         }),
-                )
-            })
-            .when(!runner_open, |strip| {
-                strip.child(
-                    self.button("Runner", 0, "Runner", false, cx)
-                        .border_l_1()
-                        .border_color(palette.divider),
                 )
             })
     }
@@ -439,7 +463,12 @@ impl Client {
                         self.button(
                             "Switch request",
                             i,
-                            format!("{}  {}", r.method, r.name),
+                            format!(
+                                "{}  {} · {}",
+                                r.request_badge(),
+                                r.name,
+                                Workspace::scope(r)
+                            ),
                             self.request_visible() && i == self.data.selected,
                             cx,
                         )
@@ -460,7 +489,7 @@ impl Client {
             }));
         v_flex()
             .occlude()
-            .w(rems(18.))
+            .w(rems(24.))
             .bg(p.workspace)
             .rounded_md()
             .border_1()

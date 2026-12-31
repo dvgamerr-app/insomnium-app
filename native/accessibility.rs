@@ -253,6 +253,7 @@ impl Accessibility {
                                     return;
                                 }
                                 app.data.preferences.split = value.round() as u8;
+                                app.schedule_save(cx);
                             }
                             (Action::Expand | Action::Collapse, Some(("Insomnium menu", 0))) => {
                                 if app.menu_open != (request.action == Action::Expand) {
@@ -282,6 +283,22 @@ impl Accessibility {
         }
     }
 
+    pub(super) fn focused_command(&self) -> Option<(&'static str, usize)> {
+        self.frame.borrow().prior.as_ref()?.command
+    }
+
+    pub(super) fn focus_row(&self, action: &'static str, index: usize, window: &mut Window) {
+        let handle = self
+            .frame
+            .borrow()
+            .rows
+            .iter()
+            .find(|(c, _, _)| c.command == Some((action, index)))
+            .map(|(c, _, _)| c.focus.clone());
+        if let Some(handle) = handle {
+            handle.focus(window);
+        }
+    }
     pub fn focus_menu(&self, window: &mut Window) {
         let focus = self
             .frame
@@ -566,7 +583,7 @@ impl Accessibility {
         cx: &App,
     ) -> UniformListScrollHandle {
         let mut f = self.frame.borrow_mut();
-        if changed || f.availability != (enabled, fold_enabled) {
+        if changed || f.rows.len() != rows.len() || f.availability != (enabled, fold_enabled) {
             f.availability = (enabled, fold_enabled);
             let mut old: HashMap<_, _> = f
                 .rows
@@ -704,7 +721,6 @@ impl Accessibility {
             true,
         )
         .track_focus(&self.divider)
-        .child(div().size_full())
     }
 
     pub fn response(&self, focus: FocusHandle) -> Div {
@@ -871,6 +887,7 @@ impl Accessibility {
         wrapper
             .track_focus(&control.focus)
             .focus(move |s| {
+                let s = s.border_1().border_color(accent);
                 if strip {
                     s.text_color(accent)
                 } else {
@@ -879,6 +896,52 @@ impl Accessibility {
             })
             .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
+                if app.ui.renaming.is_none()
+                    && app.tree.edit.is_none()
+                    && app.tree.popup.is_none()
+                    && app.ui.drawer.is_none()
+                    && app.confirm.is_none()
+                    && app.job.is_none()
+                    && !app.dialog
+                    && app.picker.is_none()
+                    && matches!(action, "Select" | "Fold" | "SelectTab")
+                {
+                    let i = index;
+                    let key = k.key.as_str();
+                    let mods = k.modifiers;
+                    let group = action == "Fold";
+                    let command = match key {
+                        "f2" => Some(if group { "Tree:rename" } else { "Row:rename" }),
+                        "delete" if mods == Default::default() => {
+                            Some(if group { "Tree:delete" } else { "Row:delete" })
+                        }
+                        "d" if mods.control && !mods.alt && !mods.shift => Some(if group {
+                            "Tree:duplicate"
+                        } else {
+                            "Row:duplicate"
+                        }),
+                        "up" if mods.alt => Some(if group { "Tree:up" } else { "Row:up" }),
+                        "down" if mods.alt => Some(if group { "Tree:down" } else { "Row:down" }),
+                        _ => None,
+                    };
+                    if let Some(command) = command {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        app.dispatch(
+                            if group {
+                                "Collection:tools"
+                            } else {
+                                "Row:menu"
+                            },
+                            i,
+                            window,
+                            cx,
+                        );
+                        app.dispatch(command, 0, window, cx);
+                        return;
+                    }
+                }
+
                 if k.key == "tab"
                     && !k.modifiers.control
                     && !k.modifiers.alt

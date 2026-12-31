@@ -2058,7 +2058,9 @@ fn blank_app_creates_linked_collection_and_restores_autosaved_scripts_and_output
 
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.invoke("Collection:menu · ＋");
+    ui.find("Home");
+    ui.find("Paste cURL");
+    ui.assert_no_control_prefix("Request URL");
     ui.invoke("Collection:create · New collection");
     ui.assert_tool_page("Collections");
     ui.focus("Collection name");
