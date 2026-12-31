@@ -95,6 +95,20 @@ impl Destination {
 }
 
 impl Review {
+    fn incoming(&self, index: usize, cx: &Context<Client>) -> (SharedString, SharedString) {
+        let row = &self.variables[index];
+        self.edits.get(&index).map_or_else(
+            || (row.name.clone().into(), row.value.clone().into()),
+            |edit| (edit.name.read(cx).value(), edit.value.read(cx).value()),
+        )
+    }
+
+    fn keeps(&self, index: usize, name: &str) -> bool {
+        !self.update
+            && name == self.variables[index].name
+            && self.destination.current.contains_key(&index)
+    }
+
     fn visible_rows(&self) -> &[usize] {
         let start = self.page * PAGE_SIZE;
         &self.destination.changes[start..(start + PAGE_SIZE).min(self.destination.changes.len())]
@@ -113,6 +127,14 @@ impl Review {
                         .default_value(row.value.clone())
                         .masked(private_value(&row.name, &row.value))
                 });
+                for input in [&name, &value] {
+                    cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                }
                 Edit { name, value }
             });
         }
@@ -354,15 +376,8 @@ impl Client {
                 let mut vars = Vec::new();
                 for &index in &review.destination.changes {
                     let row = &review.variables[index];
-                    let (destination, value) = if let Some(edit) = review.edits.get(&index) {
-                        (edit.name.read(cx).value(), edit.value.read(cx).value())
-                    } else {
-                        (row.name.clone().into(), row.value.clone().into())
-                    };
-                    if !review.update
-                        && destination.as_str() == row.name
-                        && review.destination.current.contains_key(&index)
-                    {
+                    let (destination, value) = review.incoming(index, cx);
+                    if review.keeps(index, &destination) {
                         continue;
                     }
                     if !transfer::valid_postman_variable_key(&destination) {
@@ -510,28 +525,73 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn environment_import_undo(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn environment_import_undo(&self, cx: &Context<Self>) -> Option<Div> {
         self.env_import_undo
             .as_ref()
-            .map(|_| self.button("Env undo", 0, "Undo", false, cx))
+            .filter(|undo| {
+                self.context_collection() == undo.collection
+                    && self.context_environment() == undo.destination
+                    && self.fields[29].read(cx).value().as_str() == undo.imported
+                    && self
+                        .data
+                        .preferences
+                        .environments
+                        .get(&format!("{}/{}", undo.collection, undo.destination))
+                        == Some(&undo.imported)
+            })
+            .map(|_| {
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(self.button("Env undo", 0, "Undo", false, cx))
+                    .child(
+                        div()
+                            .text_sm()
+                            .child("Restore the values before the last import."),
+                    )
+            })
     }
 
     pub(super) fn environment_review(&self, cx: &Context<Self>) -> Option<Div> {
         let review = self.env_review.as_ref()?;
         let destination = &review.destination;
-        let new = review.variables.len() - destination.current.len();
-        let changed = destination.changes.len() - new;
+        let has_conflict = destination
+            .changes
+            .iter()
+            .any(|index| destination.current.contains_key(index));
+        let mut added = 0;
+        let mut updated = 0;
+        let mut kept = 0;
+        for &index in &destination.changes {
+            let (name, value) = review.incoming(index, cx);
+            if review.keeps(index, &name) {
+                kept += 1;
+            } else if let Some(current) = destination
+                .current
+                .get(&index)
+                .filter(|_| name.as_str() == review.variables[index].name)
+            {
+                updated += usize::from(current != value.as_str());
+            } else {
+                added += 1;
+            }
+        }
         let pages = destination.changes.len().div_ceil(PAGE_SIZE);
         let key = |action, label| self.button(action, 0, label, false, cx);
         let prefix = format!("{}/", review.collection);
         Some(
             v_flex()
                 .gap_3()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Import environment"),
-                )
+                .child(div().text_sm().child(format!(
+                    "{} / {} · {} variables",
+                    review.collection,
+                    if destination.name.is_empty() {
+                        "Base environment"
+                    } else {
+                        &destination.name
+                    },
+                    review.variables.len()
+                )))
                 .child(div().text_sm().child("Import as"))
                 .child(
                     self.accessibility
@@ -573,12 +633,7 @@ impl Client {
                                 }),
                         ),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .child(format!("{new} new · {changed} changed")),
-                )
-                .when(changed > 0, |ui| {
+                .when(has_conflict, |ui| {
                     ui.child(
                         h_flex()
                             .gap_1()
@@ -664,9 +719,16 @@ impl Client {
                 })
                 .child(
                     h_flex()
-                        .gap_1()
+                        .gap_2()
                         .flex_wrap()
-                        .child(div().flex_1())
+                        .child(div().text_sm().flex_1().child(format!(
+                            "{} · {added} new · {updated} changed · {kept} kept",
+                            if review.update {
+                                "Update all"
+                            } else {
+                                "Keep existing values"
+                            }
+                        )))
                         .child(key("Env cancel", "Cancel"))
                         .child(key("Env apply", "Import")),
                 ),

@@ -475,7 +475,12 @@ fn parse_json(source: &str, budget: &mut ParseBudget) -> Result<Value, String> {
 fn parse_yaml(source: &str, budget: &mut ParseBudget) -> Result<Value, String> {
     BoundedValue { budget, depth: 0 }
         .deserialize(serde_yaml_ng::Deserializer::from_str(source))
-        .map_err(|error| format!("Invalid OpenAPI YAML: {}", short(&error.to_string())))
+        .map_err(|error| {
+            let at = error.location().map_or_else(String::new, |p| {
+                format!(" at line {}, column {}", p.line(), p.column())
+            });
+            format!("Invalid OpenAPI YAML{at}: {}", short(&error.to_string()))
+        })
 }
 
 fn short(value: &str) -> String {

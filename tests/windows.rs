@@ -2581,7 +2581,8 @@ fn environment_import_reviews_each_collision_before_send() {
     app.type_text(
         r#"{"name":"Imported test","_postman_variable_scope":"environment","values":[{"key":"city","value":"new"},{"key":"alias","value":""},{"key":"same","value":"unchanged"},{"key":"secret","value":"hidden","type":"secret"}]}"#,
     );
-    ui.invoke("Import env");
+    ui.invoke("Import section · Environment");
+    ui.invoke("Import env · Review variables");
     ui.invoke("Env destination · Base environment");
     ui.invoke("Env changes · View changes");
     ui.invoke("Env policy · Update all");
@@ -2613,7 +2614,8 @@ fn environment_import_reviews_each_collision_before_send() {
     ui.invoke("Env undo · Undo");
     ui.find("Environment import undone.");
     ui.open_import();
-    ui.invoke("Import env");
+    ui.invoke("Import section · Environment");
+    ui.invoke("Import env · Review variables");
     ui.focus("Import as");
     ui.invoke("Env apply · Import");
     ui.find("Environment imported.");

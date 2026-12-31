@@ -2377,6 +2377,7 @@ impl Client {
                             app.fields[field]
                                 .update(cx, |state, cx| state.set_value(value, window, cx));
                             if environment_file {
+                                app.ui.import_section = 1;
                                 app.capture(cx);
                                 if let Err(error) =
                                     app.import_environment("Import env", 0, window, cx)
@@ -3533,7 +3534,19 @@ impl Client {
             }
             "Filter collection" => self.only_collection = !self.only_collection,
             "History scope" => {
-                self.request_history = !self.request_history;
+                if index == 1
+                    && let ResponseSource::History {
+                        index: selected, ..
+                    } = self.response_source
+                    && self
+                        .data
+                        .history
+                        .get(selected)
+                        .is_none_or(|h| h.request.id != self.data.editor_request().id)
+                {
+                    self.restore_request_result();
+                }
+                self.request_history = index == 1;
                 self.collections.history_page = 0;
             }
             "History more" => self.collections.history_page += 1,
@@ -4147,11 +4160,13 @@ impl Client {
                 } else {
                     self.confirm = Some(action);
                     self.message = format!(
-                        "Click again to add {added} messages to this socket. Nothing will be sent."
+                        "Review {added} WebSocket messages for {} / {}. Choose Save messages to store them without sending.",
+                        r.collection, r.name
                     )
                 }
             }
             "Format body" => {
+                self.ui.drawer = None;
                 let pretty = response::format_body(&r.body, "")?;
                 self.fields[0].update(cx, |input, cx| input.set_value(pretty, window, cx))
             }
@@ -4384,6 +4399,7 @@ impl Client {
                     (5, files::pick_import(cx, false, cancel.clone()))
                 } else {
                     if action == "Attach" {
+                        self.ui.drawer = None;
                         if http::editor_mode(r) == "multipart" {
                             (0, files::pick_part(cx, r.body.clone(), cancel.clone()))
                         } else {
@@ -6227,7 +6243,9 @@ Some(Tool::Workspace) if self.collections.mode=="Workspace:settings" && self.git
 Some(Tool::Workspace)=>self.workspace_view(cx),
 Some(Tool::Collections)=>v_flex().size_full().child(self.collection_page(collection_ui::Page::Collections,cx)),
 Some(Tool::Manage) if self.ui.manage_section!=1=>v_flex().size_full().child(self.collection_page(collection_ui::Page::Manage,cx)),
-Some(Tool::History)=>self.history_view(&palette,cx),
+Some(Tool::History)=>v_flex().size_full().items_center().justify_center().gap_2()
+    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Response history"))
+    .child(caption(if self.data.history.is_empty() {"Send a request to see its response here."} else {"Select a saved response on the left."})),
 Some(Tool::Console)=>self.console_view(cx),
 _=>div().size_full().child(v_flex().w_full()
             .min_w_0()

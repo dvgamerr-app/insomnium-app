@@ -13,7 +13,7 @@ impl Client {
         cx: &Context<Self>,
     ) -> Div {
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         div()
             .flex()
             .size_full()
@@ -74,68 +74,68 @@ impl Client {
             .overflow_y_scroll()
             .overflow_x_hidden();
         for (i, h) in visible.by_ref().take(limit) {
-            let timestamp = h.recorded_label();
             let active =
                 matches!(self.response_source,ResponseSource::History{index,..} if index==i);
-            let entry = self.button(
+            list = list.child(self.button(
                 "History",
                 i,
                 format!("{}  {}", h.response.status, h.request.name),
                 active,
                 cx,
-            );
-            list = list.child(
-                v_flex()
-                    .w_full()
-                    .flex_none()
-                    .py_2()
-                    .items_start()
-                    .border_b_1()
-                    .border_color(palette.divider)
-                    .child(entry)
-                    .child(
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(h.context_label()),
-                    )
-                    .when(!timestamp.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .text_xs()
-                                .child(format!("{timestamp} · {} ms", h.response.elapsed_ms)),
-                        )
-                    }),
-            );
+            ));
         }
-        let scope = if self.request_history {
-            "This request"
-        } else {
-            "All requests"
-        };
         let clear = if self.request_history {
             "Clear request history"
         } else {
             "Clear all history"
         };
+        let clear_scope = if self.request_history {
+            "Applies to this request in all environments."
+        } else {
+            "Includes all environments and Runner reports."
+        };
         v_flex()
             .size_full()
-            .p_5()
-            .gap_3()
+            .p_2()
+            .gap_2()
             .child(
                 h_flex()
-                    .gap_3()
-                    .flex_wrap()
+                    .justify_between()
+                    .px_1()
                     .child(
                         div()
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("History"),
                     )
-                    .child(self.button("History scope", 0, scope, self.request_history, cx)),
+                    .child(self.button("Back to collections", 0, "Collections", false, cx)),
             )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(self.button(
+                        "History scope",
+                        0,
+                        "All requests",
+                        !self.request_history,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "History scope",
+                        1,
+                        "This request",
+                        self.request_history,
+                        cx,
+                    )),
+            )
+            .when(self.request_history, |d| {
+                d.child(div().text_sm().whitespace_normal().child(format!(
+                    "{} / {}",
+                    self.data.editor_request().collection,
+                    self.data.editor_request().name
+                )))
+            })
             .when(empty, |d| {
                 d.child(
                     div()
@@ -145,35 +145,70 @@ impl Client {
                 )
             })
             .child(list)
+            .when(visible.peek().is_some(), |d| {
+                d.child(self.button("History more", 0, "Load older", false, cx))
+            })
             .when(!empty, |d| {
                 d.child(
-                    h_flex()
+                    v_flex()
+                        .w_full()
+                        .items_start()
                         .gap_2()
-                        .flex_wrap()
-                        .when(visible.peek().is_some(), |row| {
-                            row.child(self.button("History more", 0, "Load older", false, cx))
-                        })
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(palette.divider)
+                        .child(
+                            div()
+                                .text_xs()
+                                .w_full()
+                                .whitespace_normal()
+                                .text_color(palette.muted)
+                                .child(clear_scope),
+                        )
                         .child(self.button("Clear history", 0, clear, false, cx)),
                 )
             })
     }
     pub(super) fn console_view(&self, cx: &Context<Self>) -> Div {
+        let palette = theme::Palette::new(&self.data.preferences);
         self.tool_view(
             "session-console",
             "Console",
             v_flex()
-                .font_family("Consolas")
                 .text_sm()
                 .gap_2()
+                .when(!self.ui.messages.is_empty(), |d| {
+                    d.child(div().text_color(palette.muted).child("Newest first"))
+                })
                 .when(self.ui.messages.is_empty(), |d| d.child("No messages yet."))
-                .children(
-                    self.ui
-                        .messages
-                        .iter()
-                        .rev()
-                        .cloned()
-                        .map(|m| div().child(m)),
-                ),
+                .children(self.ui.messages.iter().rev().map(|message| {
+                    let kind = if message == "Cancelled" || message.ends_with(" cancelled.") {
+                        Some("Cancelled")
+                    } else if message.starts_with("Invalid ") || message.starts_with("Error:") {
+                        Some("Error")
+                    } else {
+                        None
+                    };
+                    v_flex()
+                        .gap_1()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(palette.divider)
+                        .when_some(kind, |row, kind| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(kind),
+                            )
+                        })
+                        .child(
+                            div()
+                                .font_family("Consolas")
+                                .whitespace_normal()
+                                .child(message.clone()),
+                        )
+                })),
             cx,
         )
     }
@@ -183,58 +218,140 @@ impl Client {
         }
         let key = |name| self.button(name, 0, name, false, cx);
         let row = || h_flex().flex_wrap().gap_2();
-        let label = |name: &'static str| {
+        let palette = theme::Palette::new(&self.data.preferences);
+        let note = |text: String| {
             div()
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_sm()
-                .child(name)
+                .whitespace_normal()
+                .text_color(palette.secondary_text)
+                .child(text)
         };
+        let section = self.ui.import_section;
+        let sections = [
+            "Requests",
+            "Environment",
+            "HAR",
+            "WebSocket",
+            "Spec",
+            "Tests",
+        ];
         let tests = self
             .imported_tests
             .as_ref()
             .filter(|(source, _)| *source == self.fields[5].read(cx).value());
+        let socket = self.data.editor_request();
+        let review = self.review_items().map(|items| {
+            let mut counts = std::collections::BTreeMap::new();
+            for item in items {
+                *counts.entry(item.collection.as_str()).or_insert(0usize) += 1;
+            }
+            v_flex()
+                .gap_1()
+                .text_sm()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Requests to import · {}", items.len())))
+                .child(
+                    v_flex()
+                        .id("import-review-destinations")
+                        .max_h(px(100.))
+                        .overflow_y_scroll()
+                        .children(counts.into_iter().map(|(collection, count)| {
+                            div().child(format!("{collection} · {count}"))
+                        })),
+                )
+                .child(if self.har_review.is_some() {
+                    "Adds requests and captured responses to workspace history. Requests and scripts stay idle."
+                } else {
+                    "Adds requests to the workspace. Requests and scripts stay idle."
+                })
+        });
+        let hint = match section {
+            1 => format!("Review variables for {} before applying changes.", self.context_collection()),
+            2 => "Add requests and captured responses from a HAR file to history.".into(),
+            3 if socket.kind == "WebSocket" => format!("Save messages to {} / {} without sending.",socket.collection,socket.name),
+            3 => "Select a WebSocket request in Collections, then return to this tab.".into(),
+            4 => "Format or check an OpenAPI document in JSON or YAML.".into(),
+            5 => "Choose a script from the source to review in the request editor.".into(),
+            _ => "Paste cURL, a collection or an API specification. Review requests before adding them.".into(),
+        };
+        let files = self.ui.drawer == Some("Import files");
+        let actions = match section {
+            1 => row().child(self.button("Import env", 0, "Review variables", false, cx)),
+            2 => row().child(self.button(
+                "HAR + history",
+                0,
+                if self.har_review.is_some() {
+                    "Add requests and history"
+                } else {
+                    "Review HAR"
+                },
+                false,
+                cx,
+            )),
+            3 => row().when(socket.kind == "WebSocket", |d| {
+                d.child(self.button(
+                    "Import messages",
+                    0,
+                    if self.confirm == Some("Import messages") {
+                        "Save messages"
+                    } else {
+                        "Review messages"
+                    },
+                    false,
+                    cx,
+                ))
+            }),
+            4 => row()
+                .child(key("Lint"))
+                .child(key("Format spec"))
+                .child(self.button(
+                    "Rules",
+                    0,
+                    if self.recommended_rules {
+                        "Recommended"
+                    } else {
+                        "Structural"
+                    },
+                    self.recommended_rules,
+                    cx,
+                )),
+            5 => row().child(key("List tests")),
+            _ => row().child(self.button(
+                "Import",
+                0,
+                if self.pending.is_some() {
+                    "Import requests"
+                } else {
+                    "Review requests"
+                },
+                false,
+                cx,
+            )),
+        };
         self.tool_view(
             "import-spec",
-            "Import / Spec",
-            v_flex()
-                .gap_3()
-                .child(
-                    row()
-                        .child(key("Open"))
-                        .child(key("Add refs"))
-                        .child(key("cURL files"))
-                        .child(key("Postman files"))
-                        .child(key("HAR + history")),
-                )
-                .child(self.tool_field(5, cx))
-                .child(
-                    row()
-                        .child(key("Import"))
-                        .child(key("Import env"))
-                        .when(self.data.editor_request().kind == "WebSocket", |d| {
-                            d.child(key("Import messages"))
-                        }),
-                )
-                .child(label("Specification"))
-                .child(
-                    row()
-                        .child(key("Format spec"))
-                        .child(self.button(
-                            "Rules",
-                            0,
-                            if self.recommended_rules {
-                                "Recommended"
-                            } else {
-                                "Structural"
-                            },
-                            self.recommended_rules,
-                            cx,
-                        ))
-                        .child(key("Lint"))
-                        .child(key("List tests"))
-                        .child(key("Export YAML")),
-                )
-                .when_some(tests, |d, (_, tests)| {
+            if review.is_some() {"Review import"} else {"Import / Spec"},
+            v_flex().gap_3()
+                .when(review.is_none(), |d|d.child(row().gap_0().border_b_1().border_color(palette.divider)
+                    .children(sections.iter().enumerate().map(|(i, name)|self.button("Import section",i,*name,i==section,cx))))
+                .child(note(hint))
+                .child(v_flex().gap_2().p_3().rounded_lg().border_1().border_color(palette.divider).bg(palette.sidebar)
+                    .child(row()
+                        .child(self.button("Open",0,"Open file",false,cx))
+                        .child(div().text_xs().text_color(palette.muted).child("or paste below"))
+                        .child(div().flex_1())
+                        .when(matches!(section,0|4), |d|d.child(self.button("Import files",0,if files {"Hide files"} else {"Supporting files"}, files,cx))))
+                    .when(files && matches!(section,0|4), |d|d.child(row().child(key("Add refs")).when(section==0, |r|r.child(key("cURL files")).child(key("Postman files")))))
+                    .child(self.accessibility.field(5,self.fields[5].read(cx).focus_handle(cx),&socket.kind)
+                        .child(Input::new(&self.fields[5]).h(rems(8.))))))
+                .children(review)
+                .child(actions)
+                .when(section==4, |d|d.child(note(if self.recommended_rules {
+                    "Recommended rules also check operation IDs, summaries, and documented responses."
+                } else {
+                    "Structural rules check document structure, path bindings, and local references."
+                }.into())))
+                .when((section==4 && self.message.starts_with("Invalid OpenAPI")) || (section==5 && self.message=="No scripts found"),|d|d.child(note(self.message.clone())))
+                .when_some(tests.filter(|_|section==5), |d, (_, tests)| {
                     d.child(
                         self.accessibility
                             .pane(v_flex().items_start().max_h(px(120.)), "test-picker", cx)
@@ -249,7 +366,9 @@ impl Client {
                                 )
                             })),
                     )
-                }),
+                })
+                .when(section==0 && self.review_items().is_none(), |d|d.child(row().mt_2().pt_3().border_t_1().border_color(palette.divider)
+                    .child(note("Export workspace".into())).child(div().flex_1()).child(key("Export YAML")))),
             cx,
         )
     }
