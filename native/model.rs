@@ -241,9 +241,13 @@ pub struct Preferences {
     pub collapsed: Vec<String>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub group_order: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sidebar_order: Vec<String>,
     pub light: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub nocturne: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub software_rendering: bool,
     pub geometry: Option<[i32; 4]>,
@@ -736,6 +740,9 @@ impl Workspace {
         self.preferences
             .socket_message_names
             .retain(|id, _| live.contains(id));
+        self.preferences
+            .sidebar_order
+            .retain(|id| live.contains(id));
         let mut unique = HashSet::new();
         self.preferences
             .tabs

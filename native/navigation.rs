@@ -204,10 +204,18 @@ impl Client {
         self.ui.drawer = None;
     }
 
-    pub(super) fn sidebar_status(&self, index: usize) -> Option<&str> {
+    pub(super) fn sidebar_status(&self, index: usize, cx: &App) -> Option<&str> {
+        if index == self.data.selected && self.previous_method(cx).is_some() {
+            return None;
+        }
         let request = self.data.requests.get(index)?;
         self.data
             .latest_response(request, self.data.active_environment(request), true)
+            .filter(|entry| {
+                entry.request.method == request.method
+                    && entry.request.url == request.url
+                    && entry.request.query == request.query
+            })
             .map(|entry| entry.response.status.as_str())
     }
 
@@ -310,7 +318,7 @@ impl Client {
                 .get(index)
                 .ok_or("Collection closed")?
                 .clone();
-            return self.manage_collection(&name, 0, None, window, cx);
+            return self.manage_collection(&name, 2, None, window, cx);
         }
         if action == "Switch request" {
             self.ui.drawer = None;

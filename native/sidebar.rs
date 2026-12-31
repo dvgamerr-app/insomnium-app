@@ -12,6 +12,7 @@ pub(crate) struct Row {
 #[derive(Default)]
 pub(crate) struct Sidebar {
     pub rows: Vec<Row>,
+    pub counts: std::collections::HashMap<String, usize>,
     pub fold_paths: Vec<String>,
     pub single_collection: bool,
     indexed_count: Option<usize>,
@@ -61,6 +62,7 @@ impl Sidebar {
             });
         self.rows.clear();
         self.fold_paths.clear();
+        self.counts.clear();
 
         let collapsed: HashSet<_> = data
             .preferences
@@ -75,9 +77,15 @@ impl Sidebar {
                 continue;
             }
             if searching
-                && ![&item.collection, &item.name, &item.url, &item.method]
-                    .iter()
-                    .any(|value| value.to_lowercase().contains(search))
+                && ![
+                    &item.collection,
+                    &item.name,
+                    &item.url,
+                    &item.kind,
+                    &item.method,
+                ]
+                .iter()
+                .any(|value| value.to_lowercase().contains(search))
                 && !canonical_folder(&item.folder)
                     .to_lowercase()
                     .contains(search)
@@ -105,6 +113,7 @@ impl Sidebar {
                 if level > 0 {
                     path.push_str(part);
                 }
+                *self.counts.entry(path.clone()).or_default() += 1;
                 let folded = !searching && collapsed.contains(path.as_str());
                 if !seen.contains(path.as_str()) {
                     seen.insert(path.clone());
@@ -128,15 +137,19 @@ impl Sidebar {
                 self.rows.push(Row {
                     action: "Select",
                     index,
-                    label: format!("{pin}{}  {}", item.method, item.name).into(),
+                    label: format!("{pin}{}  {}", item.request_badge(), item.name).into(),
                     depth: depth.min(9),
                 });
             }
         }
-        for name in data.library.items.keys() {
+        for name in data
+            .library
+            .empty_collections
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             let path = format!("{name}/");
-            if data.library.empty_collections.contains(name)
-                && !seen.contains(&path)
+            if !seen.contains(&path)
                 && collection.is_none_or(|current| current == name)
                 && (!searching || name.to_lowercase().contains(search))
                 && !data
@@ -147,11 +160,85 @@ impl Sidebar {
                 self.rows.push(Row {
                     action: "Fold",
                     index: self.fold_paths.len(),
-                    label: format!("▸ {name}").into(),
+                    label: format!(
+                        "{} {name}",
+                        if collapsed.contains(path.as_str()) {
+                            "▸"
+                        } else {
+                            "▾"
+                        }
+                    )
+                    .into(),
                     depth: 0,
                 });
+                seen.insert(path.clone());
                 self.fold_paths.push(path);
                 self.single_collection = false;
+            }
+        }
+        if !searching {
+            let mut extra = Vec::new();
+            for scope in data.preferences.scopes.keys() {
+                let Some((name, folder)) = scope.split_once('/') else {
+                    continue;
+                };
+                if folder.is_empty()
+                    || collection.is_some_and(|n| n != name)
+                    || !seen.contains(&format!("{name}/"))
+                {
+                    continue;
+                }
+                let mut parent = format!("{name}/");
+                for (level, part) in folder.split('/').filter(|p| !p.is_empty()).enumerate() {
+                    if collapsed.contains(parent.as_str()) {
+                        break;
+                    }
+                    let path = format!("{}/{part}", parent.trim_end_matches('/'));
+                    if seen.insert(path.clone()) {
+                        let arrow = if collapsed.contains(path.as_str()) {
+                            "▸"
+                        } else {
+                            "▾"
+                        };
+                        extra.push((
+                            name,
+                            Row {
+                                action: "Fold",
+                                index: self.fold_paths.len(),
+                                label: format!("{arrow} {part}").into(),
+                                depth: (level + 1).min(8),
+                            },
+                        ));
+                        self.fold_paths.push(path.clone());
+                    }
+                    parent = path;
+                }
+            }
+            if !extra.is_empty() {
+                let mut by_parent = std::collections::HashMap::<String, Vec<Row>>::new();
+                for (_, row) in extra {
+                    let parent = self.fold_paths[row.index].rsplit_once('/').unwrap().0;
+                    by_parent.entry(parent.into()).or_default().push(row);
+                }
+                fn append(
+                    rows: &mut Vec<Row>,
+                    paths: &[String],
+                    extra: &mut std::collections::HashMap<String, Vec<Row>>,
+                    row: Row,
+                ) {
+                    let children = if row.action == "Fold" {
+                        extra.remove(paths[row.index].trim_end_matches('/'))
+                    } else {
+                        None
+                    };
+                    rows.push(row);
+                    for child in children.into_iter().flatten() {
+                        append(rows, paths, extra, child);
+                    }
+                }
+                for row in std::mem::take(&mut self.rows) {
+                    append(&mut self.rows, &self.fold_paths, &mut by_parent, row);
+                }
             }
         }
         true

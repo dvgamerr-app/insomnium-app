@@ -213,7 +213,8 @@ impl Controls {
 
     fn open_collection_section(&self, collection: &str, action: &str) {
         self.invoke(&format!("Collection:tools · {collection}"));
-        self.invoke(action);
+        self.invoke("Tree:manage · Collection settings");
+        self.invoke(&format!("Manage section · {action}"));
         self.assert_tool_page(collection);
     }
 
@@ -779,10 +780,14 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.invoke("Collection · Default");
     ui.assert_tool_page("Default");
     ui.invoke("Manage section · Cookies");
-    ui.focus("Cookie");
-    app.type_text("test=fixture");
-    ui.invoke("Set cookie");
-    ui.find("Cookie submitted. Inspect Cookies for applicable values.");
+    ui.invoke("Cookie:add · Add cookie");
+    ui.focus("Name");
+    app.type_text("test");
+    ui.focus("Value");
+    app.type_text("fixture");
+    ui.invoke("Cookie:save · Save cookie");
+    ui.find("Cookie:edit · test");
+    ui.invoke("Manage section · Settings");
     ui.invoke("Clear cookies");
     ui.find("This will clear session cookies for collection “Default” only.");
     ui.invoke("Cancel");
@@ -790,12 +795,15 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.invoke("Clear cookies");
     ui.invoke("Confirm action · Delete");
     ui.find("Cookies cleared");
-    ui.open_collection_section("Default", "Tree:variables · Variables");
+    ui.open_collection_section("Default", "Variables");
+    ui.invoke("Var:bulk · Bulk Edit");
     ui.focus("Group variables");
     ui.assert_no_control_prefix("Collection:connect");
     ui.invoke("Close tool · Close Default");
     ui.open_bulk_edit("Request headers");
-    ui.invoke("Tab · Runner");
+    ui.assert_no_control_prefix("Tab · Runner");
+    ui.invoke("Search commands · Search commands (Ctrl+K)");
+    ui.invoke("Jump · Runner");
     ui.assert_tool_page("Runner");
     ui.assert_no_control_prefix("Tab · Runner");
     ui.find("Choose CSV");
@@ -2527,7 +2535,7 @@ fn collection_auth_migrates_conflicting_environment_defaults_only_after_confirma
     assert_eq!(saved().as_array().unwrap().len(), 2);
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.open_collection_section("Default", "Tree:authentication · Authentication");
+    ui.open_collection_section("Default", "Authentication");
     ui.invoke_prefix("Auth adopt · Use Base");
     ui.invoke_prefix("Auth adopt · Use QA");
     ui.find_prefix("Auth adopt · Use Base");
@@ -2597,8 +2605,8 @@ fn collection_auth_shares_on_send_and_can_be_skipped() {
     };
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.open_collection_section("Default", "Tree:authentication · Authentication");
-    ui.invoke("Auth setup · Set collection auth");
+    ui.open_collection_section("Default", "Authentication");
+    ui.find("Collection token");
     ui.invoke("Auth types · Bearer Token");
     ui.invoke("Auth type · OAuth 2.0");
     ui.find("Token · Get token for collection");
@@ -2670,10 +2678,11 @@ fn collection_auth_shares_on_send_and_can_be_skipped() {
     check_send(&ui, None, false);
     ui.invoke("SelectTab · Login");
     check_send(&ui, Some("bearer fixture-shared"), true);
-    ui.open_collection_section("Default", "Tree:authentication · Authentication");
+    ui.open_collection_section("Default", "Authentication");
     ui.invoke("Auth clear · Remove authentication");
     ui.invoke("Confirm action · Delete");
-    ui.find("Auth setup · Set collection auth");
+    ui.find("Not set");
+    ui.find("Collection token");
     ui.invoke("Close tool · Close Default");
     check_send(&ui, None, false);
     choose_environment(&ui, "Choose env · QA");
@@ -3182,8 +3191,8 @@ fn sidebar_folder_actions_preserve_scoped_variables_and_confirm_deletion() {
     ui.focus("New group name");
     app.type_text("Catalog");
     ui.invoke("SelectTab · Home");
-    ui.find("New group name");
-    ui.invoke("Tree:apply · Apply");
+    ui.find("Collection:tools · Shop/Catalog");
+    ui.assert_no_control_prefix("New group name");
     ui.invoke("Collection:tools · Shop/Catalog");
     ui.assert_no_control_prefix("SelectTab · New Request");
     ui.invoke("Tree:variables · Variables");
@@ -3191,6 +3200,7 @@ fn sidebar_folder_actions_preserve_scoped_variables_and_confirm_deletion() {
     ui.invoke("SelectTab · Home");
     ui.find("Request URL");
     ui.invoke("Tool · Shop");
+    ui.invoke("Var:bulk · Bulk Edit");
     ui.focus("Group variables");
     app.type_text("currency=THB");
     app.command(0, 2);

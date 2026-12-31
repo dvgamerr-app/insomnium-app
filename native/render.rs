@@ -330,6 +330,27 @@ impl Workspace {
                 return Err(super::TOKEN_EXPIRED.into());
             }
             out.auth = match token.oauth_prefix.as_deref() {
+                None if request.auth.trim().is_empty()
+                    && self
+                        .collection_auth
+                        .get(&request.collection)
+                        .is_some_and(|a| a.template) =>
+                {
+                    let resolved = renderer.text(&token.value, false, 0)?;
+                    if resolved.trim().is_empty()
+                        || resolved.len() > 16384
+                        || reqwest::header::HeaderValue::from_str(&resolved).is_err()
+                        || token.value.starts_with("Bearer ")
+                            && resolved
+                                .strip_prefix("Bearer ")
+                                .is_none_or(|t| t.is_empty() || t.contains(char::is_whitespace))
+                    {
+                        return Err(
+                            "Invalid collection authentication after resolving variables".into(),
+                        );
+                    }
+                    resolved
+                }
                 None | Some("") => token.value.clone(),
                 Some(prefix) => {
                     let raw = token

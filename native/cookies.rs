@@ -250,6 +250,135 @@ pub fn clear_collection(collection: &str) {
         jar.retire();
     }
 }
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub expires: String,
+    pub secure: bool,
+    pub http_only: bool,
+    pub host_only: bool,
+}
+
+fn entry(c: &Cookie<'_>) -> Entry {
+    Entry {
+        name: c.name().into(),
+        value: c.value().into(),
+        domain: String::from(&c.domain),
+        path: c.path.as_ref().into(),
+        expires: match &c.expires {
+            cookie_store::CookieExpiration::SessionEnd => "Session".into(),
+            cookie_store::CookieExpiration::AtUtc(t) => {
+                format!("{} {:02}:{:02} UTC", t.date(), t.hour(), t.minute())
+            }
+        },
+        secure: c.secure() == Some(true),
+        http_only: c.http_only() == Some(true),
+        host_only: matches!(c.domain, CookieDomain::HostOnly(_)),
+    }
+}
+pub(crate) fn entries(collection: &str) -> Vec<Entry> {
+    let mut entries = jar(collection)
+        .lock()
+        .iter_unexpired()
+        .map(entry)
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| (&a.domain, &a.path, &a.name).cmp(&(&b.domain, &b.path, &b.name)));
+    entries
+}
+fn current_cookie(
+    store: &cookie_store::CookieStore,
+    old: &Entry,
+) -> Result<Cookie<'static>, String> {
+    store
+        .get(&old.domain, &old.path, &old.name)
+        .filter(|c| entry(c) == *old)
+        .map(|c| c.clone().into_owned())
+        .ok_or_else(|| "Cookie changed or expired. Reopen it to continue.".into())
+}
+pub(crate) fn remove_entry(collection: &str, old: &Entry) -> Result<(), String> {
+    let jar = jar(collection);
+    let mut store = jar.lock();
+    current_cookie(&store, old)?;
+    store.remove(&old.domain, &old.path, &old.name);
+    Ok(())
+}
+pub(crate) fn save_entry(collection: &str, old: Option<&Entry>, new: &Entry) -> Result<(), String> {
+    let host =
+        canonical_domain(&new.domain).ok_or("Enter a valid domain without a scheme or port")?;
+    if !new.host_only && !allows_subdomains(&host) {
+        return Err("This domain requires a host-only cookie".into());
+    }
+    if new.name.is_empty()
+        || !new
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        || !new.path.starts_with('/')
+        || new.path.trim() != new.path
+        || new.value.trim() != new.value
+        || [&new.path, &new.value]
+            .iter()
+            .any(|s| !s.is_ascii() || s.contains(';') || s.chars().any(char::is_control))
+    {
+        return Err("Check the cookie name, value and path. Paths must start with /.".into());
+    }
+    if (new.name.starts_with("__Secure-") && !new.secure)
+        || (new.name.starts_with("__Host-") && !(new.host_only && new.secure && new.path == "/"))
+    {
+        return Err(
+            "Check the Secure, host-only and path requirements for this cookie prefix".into(),
+        );
+    }
+    let domain = host.to_string();
+    let url = checked_url(&format!("https://{domain}/"))?;
+    let jar = jar(collection);
+    let mut store = jar.lock();
+    if jar.retired.load(Ordering::Relaxed) {
+        return Err("Cookie jar owner changed".into());
+    }
+    let previous = old.map(|o| current_cookie(&store, o)).transpose()?;
+    let mut raw = cookie_store::RawCookie::new(new.name.clone(), new.value.clone());
+    raw.set_path(new.path.clone());
+    if !new.host_only {
+        raw.set_domain(domain.clone())
+    }
+    raw.set_secure(new.secure);
+    raw.set_http_only(new.http_only);
+    if let Some(c) = previous {
+        raw.set_same_site(c.same_site());
+        if let cookie_store::CookieExpiration::AtUtc(t) = c.expires {
+            raw.set_expires(t)
+        }
+    }
+    if raw.to_string().len() > 4096 {
+        return Err("Cookie exceeds 4096 bytes".into());
+    }
+    let cookie = Cookie::try_from_raw_cookie(&raw, &url)
+        .map_err(|_| "Invalid cookie")?
+        .into_owned();
+    if !stored_domain_is_safe(&cookie) {
+        return Err("Invalid cookie domain".into());
+    }
+    let mut draft = store.clone();
+    if let Some(o) = old {
+        draft.remove(&o.domain, &o.path, &o.name);
+    }
+    if draft.get(&domain, &new.path, &new.name).is_some() {
+        return Err("A cookie with this domain, name and path already exists".into());
+    }
+    if draft.iter_unexpired().count() >= COOKIE_LIMIT {
+        return Err("Cookie limit reached".into());
+    }
+    draft
+        .insert(cookie, &url)
+        .map_err(|_| "Cookie rejected for this domain")?;
+    *store = draft;
+    Ok(())
+}
+
 pub fn edit(collection: &str, url: &str, cookie: &str) -> Result<(), String> {
     let url = checked_url(url)?;
     let (name, _) = cookie

@@ -113,6 +113,11 @@ fn fingerprint(data: &Workspace) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     data.requests.hash(&mut hash);
+    data.library
+        .empty_collections
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .hash(&mut hash);
     data.history.hash(&mut hash);
     data.preferences.hash(&mut hash);
     data.selected.hash(&mut hash);
@@ -309,6 +314,7 @@ impl std::ops::Index<usize> for Editors {
 }
 
 struct RequestList {
+    edge_scroll: Option<Task<()>>,
     client: WeakEntity<Client>,
     scroll: UniformListScrollHandle,
     state: (usize, bool, bool, bool, bool, i8, bool, usize, usize, u64),
@@ -339,9 +345,9 @@ impl Render for RequestList {
                                 && row.action == "Select"
                                 && row.index == app.data.selected;
                             let index = row.index;
-                            if group && app.tree.edit.as_ref().is_some_and(|(_, path)| path == &app.sidebar.fold_paths[index]) {
+                            if group && !(app.tree.header_edit&&app.ui.active_tool==Some(Tool::Manage)) && app.tree.edit.as_ref().is_some_and(|(_, path)| path == &app.sidebar.fold_paths[index]) {
                                 let field = &app.fields[31];
-                                return h_flex().w_full().gap_1().h(rems(1.9))
+                                return h_flex().w_full().gap_1().h(rems(1.75))
                                     .child(app.accessibility.field(31, field.read(cx).focus_handle(cx), "")
                                         .flex_1().min_w_0().child(Input::new(field)))
                                     .child(app.button("Tree:apply", 0, "Apply", false, cx))
@@ -353,7 +359,14 @@ impl Render for RequestList {
                                 .rounded_md()
                                 .when(active, |d| d.bg(palette.selected))
                                 .hover(move |s| s.bg(if active { palette.selected } else { palette.hover }))
-                                .h(rems(1.9))
+                                .h(rems(1.75))
+                                .when(!group,|d|{
+                                    let r=&app.data.requests[index];
+                                    let drag=tree_ui::RequestDrag(r.id.clone(),format!("{}  {}",r.request_badge(),r.name));
+                                    d.child(div().id(("grip",index)).w(rems(0.85)).flex_none().cursor_move()
+                                      .text_color(palette.muted).opacity(0.).group_hover("collection-row",|s|s.opacity(1.))
+                                      .child("⠿").on_drag(drag,|drag,_,_,cx|cx.new(|_|drag.clone())))
+                                })
                                 .child(
                                     app.button(
                                         row.action,
@@ -364,10 +377,37 @@ impl Render for RequestList {
                                     )
                                     .flex_1()
                                     .min_w_0()
-                                    .pl(rems(row.depth as f32 * 1.4)),
+                                    .pl(rems((row.depth as f32 - if group{0.}else{1.}).max(0.) * 0.85)),
                                 )
+                                .when(!group,|d|{
+                                    let r=&app.data.requests[index];
+                                    let target=r.id.clone();
+                                    let path=Workspace::scope(r);
+                                    let more=app.button("Row:menu",index,"•••",false,cx);
+                                    let d=d.on_mouse_down(MouseButton::Right,cx.listener(move|app,_:&MouseDownEvent,window,cx|{
+                                        app.dispatch("Row:menu",index,window,cx);cx.stop_propagation();
+                                    })).child(if active{more}else{hover(more)});
+                                    let accent=palette.primary;
+                                    let after=app.tree.insert_after;
+                                    h_flex().h(rems(1.75)).w_full().child(div().id(("request-drop",index)).size_full()
+                                        .drag_over::<tree_ui::RequestDrag>(move|s,_,_,_|if after{s.border_b_2().border_color(accent)}else{s.border_t_2().border_color(accent)})
+                                        .on_drag_move(cx.listener(move|app,event:&gpui::DragMoveEvent<tree_ui::RequestDrag>,_,cx|{
+                                            if event.bounds.contains(&event.event.position){
+                                                let after=event.event.position.y>event.bounds.center().y;
+                                                if app.tree.insert_after!=after{app.tree.insert_after=after;app.request_list.update(cx,|_,cx|cx.notify());}
+                                            }
+                                        }))
+                                        .on_drop(cx.listener(move|app,drag:&tree_ui::RequestDrag,window,cx|{
+                                            if let Err(e)=app.drop_request(&drag.0,&path,Some((target.clone(),app.tree.insert_after)),false,window,cx){app.message=e;}
+                                            cx.notify();
+                                        })).child(d))
+                                })
                                 .when(group,|d|{
                                     let path=app.sidebar.fold_paths[index].clone();
+                                    let dest=path.clone();
+                                    let over=path.clone();
+                                    let count=app.sidebar.counts.get(&path).copied().unwrap_or_default();
+                                    let d=d.relative().child(div().absolute().right_2().text_xs().text_color(palette.muted).group_hover("collection-row",|s|s.opacity(0.)).child(count.to_string()));
                                     let accent=palette.selected;
                                     d.on_mouse_down(MouseButton::Right,cx.listener(move|app,event:&MouseDownEvent,window,cx|{
                                         app.dispatch("Collection:tools",index,window,cx);
@@ -376,11 +416,19 @@ impl Render for RequestList {
                                     })).child(hover(app.button("Tree:add",index,"＋",false,cx)))
                                     .child(hover(app.button("Collection:tools",index,"•••",false,cx)))
                                     .map(|d|div().id(("tree-drop",index)).size_full()
+                                    .drag_over::<tree_ui::RequestDrag>(move|s,_,_,_|s.bg(accent))
+                                    .on_drag_move(cx.listener(move|app,event:&gpui::DragMoveEvent<tree_ui::RequestDrag>,window,cx|{
+                                        if event.bounds.contains(&event.event.position){app.hover_folder(&over,event.bounds,window,cx);}
+                                    }))
+                                    .on_drop(cx.listener(move|app,drag:&tree_ui::RequestDrag,window,cx|{
+                                        if let Err(e)=app.drop_request(&drag.0,&dest,None,false,window,cx){app.message=e;}
+                                        cx.notify();
+                                    }))
                                     .on_drag(tree_ui::GroupDrag(path.clone()),|drag,_,_,cx|cx.new(|_|drag.clone()))
                                     .drag_over::<tree_ui::GroupDrag>(move|s,_,_,_|s.bg(accent))
                                     .on_drop(cx.listener(move|app,drag:&tree_ui::GroupDrag,window,cx|{
                                         if let Err(e)=app.move_group(&drag.0,&path,window,cx){app.message=e;}cx.notify();
-                                    })).child(d)).map(|row|h_flex().h(rems(1.9)).w_full().child(row))
+                                    })).child(d)).map(|row|h_flex().h(rems(1.75)).w_full().child(row))
                                 })
                         })
                         .collect::<Vec<_>>()
@@ -388,6 +436,29 @@ impl Render for RequestList {
                 .unwrap_or_default()
         })
         .track_scroll(self.scroll.clone())
+        .on_drag_move(cx.listener(|list,_:&gpui::DragMoveEvent<tree_ui::RequestDrag>,window,cx|{
+            if list.edge_scroll.is_some(){return;}
+            list.edge_scroll=Some(cx.spawn_in(window,async move|this,cx|{
+                loop {
+                    Timer::after(std::time::Duration::from_millis(32)).await;
+                    let keep=this.update_in(cx,|list,window,cx|{
+                        if !cx.has_active_drag(){list.edge_scroll=None;return false;}
+                        let scroll=list.scroll.0.borrow().base_handle.clone();
+                        let bounds=scroll.bounds();
+                        let p=window.mouse_position();
+                        if bounds.contains(&p){
+                            let delta=if p.y<bounds.top()+px(28.){10.}else if p.y>bounds.bottom()-px(28.){-10.}else{return true};
+                            let mut offset=scroll.offset();
+                            offset.y+=px(delta);
+                            scroll.set_offset(offset);
+                            window.refresh();
+                        }
+                        true
+                    });
+                    if !matches!(keep,Ok(true)){break}
+                }
+            }));
+        }))
         .size_full()
     }
 }
@@ -1140,6 +1211,9 @@ impl Client {
             (self.context_key(), true, get(29)),
             (self.edited_scope.clone(), false, get(30)),
         ] {
+            if !values && collection_variables::validate_source(&value).is_err() {
+                continue;
+            }
             let map = if values {
                 &mut self.data.preferences.environments
             } else {
@@ -3036,7 +3110,8 @@ impl Client {
         self.capture(cx);
         let current_scope = Workspace::scope(self.data.editor_request());
         let collection_scope = format!("{}/", self.data.editor_request().collection);
-        if self.edited_scope != collection_scope
+        if self.ui.active_tool != Some(Tool::Manage)
+            && self.edited_scope != collection_scope
             && self.edited_scope != current_scope
             && !current_scope
                 .strip_prefix(&self.edited_scope)
@@ -3380,39 +3455,25 @@ impl Client {
                     return Ok(());
                 }
                 if !self.data.requests.iter().any(|r| r.collection == name)
+                    && !self.data.library.empty_collections.contains(name)
                     && self.data.reserved_collection(name)
                 {
                     return Err("That name is reserved by existing settings".into());
                 }
-                if !confirmed
-                    && self
-                        .data
-                        .requests
-                        .iter()
-                        .filter(|r| r.collection == old)
-                        .count()
-                        == 1
-                {
+                if !confirmed {
                     self.confirm = Some(action);
-                    self.message="Last request. Move again to remove the old collection, its variables and cookies.".into();
+                    self.message = format!(
+                        "Move to {name}? Inherited authentication and variables will change. Session credentials will be cleared."
+                    );
                     return Ok(());
                 }
                 let r = &mut self.data.requests[selected];
-                self.grpc_session.retire(&r.id);
-                self.schema_cache.remove(&r.id);
+                let id = r.id.clone();
                 r.file_cookies.clear();
                 r.collection = name.into();
                 self.sidebar.invalidate();
-                let id = r.id.clone();
-                self.data.detach_history(|owner| owner == id);
-                self.data.tokens.remove(&id);
-                self.request_scripts.remove(&id);
-                self.signing.remove(&id);
-                self.network.requests.remove(&id);
-                if !self.data.requests.iter().any(|r| r.collection == old) {
-                    self.data.retire_collection(&old);
-                    cookies::clear_collection(&old)
-                }
+                self.leave_collection(&id, &old);
+                self.data.library.empty_collections.remove(name);
                 self.open(selected, window, cx)
             }
             "Collection variables" => {
@@ -3445,6 +3506,7 @@ impl Client {
                         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
                 });
                 self.fields[19].update(cx, |s, cx| s.set_value("", window, cx));
+                self.data.library.empty_collections.remove(&next.collection);
                 self.data.requests.push(next);
                 self.sidebar.invalidate();
                 self.message = "Created with a first request.".into();
@@ -3454,14 +3516,19 @@ impl Client {
                     "Remove env" => {
                         let name = self.fields[28].read(cx).value();
                         if name.trim().is_empty() {
-                            "base environment overrides".to_owned()
+                            format!("base environment overrides in {}", self.ui.collection)
                         } else {
-                            format!("environment {}", name.trim())
+                            format!("environment {} in {}", name.trim(), self.ui.collection)
                         }
                     }
                     _ => format!(
-                        "collection {} with its requests, variables and cookies",
-                        self.data.group_target(group)?.0
+                        "collection {} with {} requests, variables and cookies",
+                        self.data.group_target(group)?.0,
+                        self.data
+                            .requests
+                            .iter()
+                            .filter(|r| r.collection == group.trim_end_matches('/'))
+                            .count()
                     ),
                 };
                 self.confirm = Some(action);
@@ -3477,6 +3544,12 @@ impl Client {
                 self.check_auth_switch(cx)?;
                 let (collection, selected_folder) = self.data.group_target(group)?;
                 let owner = collection.to_owned();
+                let deleting_open_folder = action == "Delete folder"
+                    && self.ui.active_tool == Some(Tool::Manage)
+                    && self
+                        .edited_scope
+                        .strip_prefix(group)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
                 let current_id = self.data.editor_request().id.clone();
                 let current_scope = Workspace::scope(self.data.editor_request());
                 let target = if action.starts_with("Delete") {
@@ -3484,30 +3557,23 @@ impl Client {
                 } else {
                     self.fields[31].read(cx).value()
                 };
-                let last = action == "Delete folder"
-                    && self
+                if action == "Delete folder" && !confirmed {
+                    let count = self
                         .data
                         .requests
                         .iter()
-                        .filter(|r| r.collection == owner)
-                        .all(|r| {
-                            let path = model::canonical_folder(&r.folder);
-                            path == selected_folder
-                                || path
-                                    .strip_prefix(&selected_folder)
-                                    .is_some_and(|tail| tail.starts_with('/'))
-                        });
-                if action == "Delete folder" && !confirmed {
+                        .filter(|r| {
+                            r.collection == owner
+                                && (model::canonical_folder(&r.folder) == selected_folder
+                                    || model::canonical_folder(&r.folder)
+                                        .strip_prefix(selected_folder)
+                                        .is_some_and(|s| s.starts_with('/')))
+                        })
+                        .count();
                     self.confirm = Some(action);
-                    self.message = if last {
-                        format!(
-                            "This will also remove {owner}, including its variables and cookies."
-                        )
-                    } else {
-                        format!(
-                            "This will remove {selected_folder}, its subfolders and their requests."
-                        )
-                    };
+                    self.message = format!(
+                        "Remove {selected_folder}, its variables, subfolders and {count} requests? The collection will stay."
+                    );
                     return Ok(());
                 }
                 if matches!(
@@ -3574,20 +3640,16 @@ impl Client {
                             .saved_cookies
                             .insert(target.into(), saved);
                     }
-                } else if action == "Delete collection"
-                    || (last && !self.data.requests.iter().any(|r| r.collection == owner))
-                {
+                } else if action == "Delete folder" {
+                    self.data.keep_empty(&owner);
+                } else if action == "Delete collection" {
                     self.ui
                         .tools
                         .retain(|t| t.tool != Tool::Manage || t.name != owner);
                     if self.ui.environment_collection.as_deref() == Some(&owner) {
                         self.ui.environment_collection = None;
                     }
-                    if self.ui.active_tool == Some(Tool::Manage)
-                        && current_scope
-                            .split_once('/')
-                            .is_some_and(|(name, _)| name == owner)
-                    {
+                    if self.ui.active_tool == Some(Tool::Manage) && self.ui.collection == owner {
                         self.return_to_request();
                     }
                     self.data.retire_collection(&owner);
@@ -3597,8 +3659,7 @@ impl Client {
                     self.data.selected = index;
                     if Workspace::scope(self.data.editor_request()) != current_scope {
                         self.load_editor(index, window, cx);
-                    } else if self.ui.collection == owner && (last || action == "Delete collection")
-                    {
+                    } else if self.ui.collection == owner && action == "Delete collection" {
                         self.ui
                             .collection
                             .clone_from(&self.data.editor_request().collection);
@@ -3606,6 +3667,10 @@ impl Client {
                     }
                 } else {
                     self.load_surviving_editor(next, window, cx);
+                }
+                if deleting_open_folder {
+                    self.edit_scope(format!("{owner}/"), window, cx);
+                    self.manage_collection(&owner, 2, None, window, cx)?;
                 }
             }
             "Use env" | "Remove env" | "Choose env" | "Base environment" => {
@@ -4251,7 +4316,11 @@ impl Client {
             }
             "Cookies" => {
                 let url = self.data.input_destination(&self.data.requests[selected])?;
-                let body = cookies::inspect(&self.data.requests[selected].collection, &url)?;
+                let body = cookies::inspect(&self.data.requests[selected].collection, &url)?
+                    .split(';')
+                    .filter_map(|pair| pair.split_once('=').map(|(name, _)| name.trim().to_owned()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 self.ui.cookie_preview = Some(format!(
                     "{} rejected\n{body}",
                     cookies::rejected(&self.data.requests[selected].collection)
@@ -4266,11 +4335,17 @@ impl Client {
                 self.data
                     .preferences
                     .saved_cookies
-                    .insert(r.collection.clone(), "[]".into());
+                    .insert(self.ui.collection.clone(), "[]".into());
+                cookies::snapshot(&mut self.data.preferences.saved_cookies)?;
+                self.schedule_save(cx);
                 self.message = "Persistent cookies will be included on Save.".into()
             }
             "Session only" => {
-                self.data.preferences.saved_cookies.remove(&r.collection);
+                self.data
+                    .preferences
+                    .saved_cookies
+                    .remove(&self.ui.collection);
+                self.schedule_save(cx);
                 self.message =
                     "Save to remove stored cookies. Backups may retain old cookies.".into()
             }
@@ -4295,7 +4370,7 @@ impl Client {
                 self.confirm = Some(action);
                 self.message = format!(
                     "This will clear session cookies for collection “{}” only.",
-                    r.collection
+                    self.ui.collection
                 )
             }
             "Set cookie" => {
@@ -4303,10 +4378,12 @@ impl Client {
                 let url = self.data.input_destination(req)?;
                 cookies::edit(&req.collection, &url, &self.fields[32].read(cx).value())?;
                 self.ui.cookie_preview = None;
-                self.message = "Cookie submitted. Inspect Cookies for applicable values.".into()
+                self.message = "Cookie submitted. Inspect Cookies for applicable names.".into()
             }
             "Clear cookies" => {
-                cookies::clear_collection(&r.collection);
+                cookies::clear_collection(&self.ui.collection);
+                cookies::snapshot(&mut self.data.preferences.saved_cookies)?;
+                self.schedule_save(cx);
                 self.ui.cookie_preview = None;
                 self.message = "Cookies cleared".into()
             }
@@ -4412,26 +4489,30 @@ impl Client {
                 self.git_refresh(cx);
             }
             "Up" | "Down" => {
-                let requests = &self.data.requests;
-                let current = &requests[selected];
-                let folder = model::canonical_folder(&current.folder);
-                let matches = |item: &Request| {
-                    item.collection == current.collection
-                        && model::canonical_folder(&item.folder) == folder
-                        && item.pinned == current.pinned
-                };
-                let next = if action == "Up" {
-                    requests[..selected].iter().rposition(matches)
-                } else {
-                    requests[selected + 1..]
-                        .iter()
-                        .position(matches)
-                        .map(|n| n + selected + 1)
-                }
-                .ok_or("No more requests in this folder and pin group")?;
-                self.data.requests.swap(selected, next);
+                let current = self.data.editor_request();
+                let siblings = self
+                    .data
+                    .sidebar()
+                    .into_iter()
+                    .filter(|(_, r)| {
+                        r.collection == current.collection
+                            && model::canonical_folder(&r.folder)
+                                == model::canonical_folder(&current.folder)
+                            && r.pinned == current.pinned
+                    })
+                    .map(|(_, r)| r.id.clone())
+                    .collect::<Vec<_>>();
+                let pos = siblings
+                    .iter()
+                    .position(|s| *s == current.id)
+                    .ok_or("Request changed")?;
+                let next = pos
+                    .checked_add_signed(if action == "Up" { -1 } else { 1 })
+                    .and_then(|i| siblings.get(i))
+                    .ok_or("No more requests in this folder and pin group")?;
+                self.data
+                    .place_request(&siblings[pos], Some((next, action == "Down")));
                 self.sidebar.invalidate();
-                self.data.selected = next;
             }
             "New" | "Duplicate" => {
                 let next = if action == "Duplicate" {
@@ -4455,6 +4536,7 @@ impl Client {
                     }
                 };
                 self.fields[19].update(cx, |state, cx| state.set_value("", window, cx));
+                self.data.library.empty_collections.remove(&next.collection);
                 self.data.requests.push(next);
                 self.open(self.data.requests.len() - 1, window, cx)
             }
@@ -4492,7 +4574,7 @@ impl Client {
                     "Clear history" if self.request_history => "This will clear this request’s history in all environments.",
                     "Clear history" => "This will clear history for all requests and Runner reports.",
                     "Export collection"|"Export YAML" => "Copies public request data without authentication or private variables.",
-                    "Delete" if self.data.requests.iter().filter(|item|item.collection==self.data.requests[selected].collection).count()==1=>"This is the last request. Its collection, variables and cookies will also be deleted.",
+                    "Delete" if self.data.requests.iter().filter(|item|item.collection==self.data.requests[selected].collection).count()==1=>"The collection, variables and cookies will be kept.",
                     _ => "This will remove the request from its collection.",
                 }
                 .into()
@@ -5415,6 +5497,14 @@ impl Client {
 impl Render for Client {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.git_prepare(window, cx);
+        if self.ui.active_tool == Some(Tool::Manage) {
+            match self.ui.manage_section {
+                2 => self.prepare_variables(window, cx),
+                3 => self.prepare_cookie_editor(window, cx),
+                _ => {}
+            }
+        }
+
         if self.git_ui.visible && self.ui.active_tool != Some(Tool::Sync) {
             self.show_tool(Tool::Sync);
         }
@@ -5425,9 +5515,7 @@ impl Render for Client {
         {
             self.return_to_request();
         }
-        if (self.request_visible() || self.ui.active_tool == Some(Tool::Manage))
-            && self.ui.collection != self.data.editor_request().collection
-        {
+        if self.request_visible() && self.ui.collection != self.data.editor_request().collection {
             self.ui
                 .collection
                 .clone_from(&self.data.editor_request().collection);
@@ -5450,12 +5538,19 @@ impl Render for Client {
             self.fields.0[*i] = Some(Self::editor(*i, value, hint, window, cx));
             false
         });
+        self.prepare_collection_preview(cx);
         self.settings_prepare(window, cx);
         self.environment_prepare(window, cx);
         self.track_tab();
         let tool = self.ui.active_tool;
         let request_view = self.request_visible();
-        let show_result = request_view
+        let width = f32::from(window.viewport_size().width);
+        let narrow = width < 970.;
+        let full_picker = self.picker.as_ref().is_some_and(|p| p.completion.is_none());
+        let show_result = (request_view
+            && !(full_picker
+                && (narrow
+                    || self.data.preferences.split < 45 && self.data.preferences.split != 0)))
             || (tool == Some(Tool::Import) && self.ui.request_result.is_some())
             || (tool == Some(Tool::History)
                 && matches!(self.response_source, ResponseSource::History { .. }));

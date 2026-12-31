@@ -481,9 +481,10 @@ impl Client {
         let active = self.context_environment();
         let collection = self.context_collection();
         let prefix = format!("{collection}/");
-        let palette =
-            theme::Palette::new(self.data.preferences.light, self.data.preferences.nocturne);
+        let palette = theme::Palette::new(&self.data.preferences);
         let state = &self.env_editor;
+        let environment = if active.is_empty() { "Base" } else { active };
+        let scope = format!("{collection} / {environment}");
         let query = state.search.as_ref().map_or_else(String::new, |search| {
             search.read(cx).value().trim().to_lowercase()
         });
@@ -656,6 +657,10 @@ impl Client {
         let visible_rows: Vec<_> = rows.by_ref().take(ROWS_PER_PAGE).collect();
         let more_rows = rows.next().is_some();
         let has_rows = !visible_rows.is_empty();
+        let status_cell = || div().w(rems(6.)).flex_none();
+        let text_cell = || div().min_w_0().flex_1().truncate();
+        let visibility_cell = || div().w(rems(6.)).flex_none();
+        let actions_cell = || h_flex().w(rems(8.5)).flex_none().gap_1().justify_end();
         let rows = visible_rows.into_iter().map(|(index, variable)| {
             let is_private = variable.field == 20;
             let confirming = is_private
@@ -672,7 +677,7 @@ impl Client {
                 .border_b_1()
                 .border_color(palette.divider)
                 .py_2()
-                .child(div().w(px(44.)).flex_none().child(self.button(
+                .child(status_cell().child(self.button(
                     "EnvUI:toggle",
                     index,
                     if variable.enabled {
@@ -683,31 +688,19 @@ impl Client {
                     variable.enabled,
                     cx,
                 )))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(variable.key.to_owned()),
-                )
-                .child(div().min_w_0().flex_1().truncate().child(if is_private {
+                .child(text_cell().child(variable.key.to_owned()))
+                .child(text_cell().child(if is_private {
                     "••••••".to_owned()
                 } else {
                     variable.value.to_owned()
                 }))
                 .child(
-                    div()
-                        .w(rems(5.))
-                        .flex_none()
+                    visibility_cell()
                         .text_color(palette.muted)
                         .child(if is_private { "🔒 Private" } else { "Public" }),
                 )
                 .child(
-                    h_flex()
-                        .w(rems(6.75))
-                        .flex_none()
-                        .gap_1()
-                        .justify_end()
+                    actions_cell()
                         .child(self.button("EnvUI:edit", index, "Edit", false, cx))
                         .when(!confirming, |cell| {
                             let scope = if is_private { "private" } else { "public" };
@@ -719,6 +712,8 @@ impl Client {
                                     false,
                                     cx,
                                 )
+                                .min_w_0()
+                                .truncate()
                                 .border_0()
                                 .bg(palette.editor)
                                 .text_color(palette.muted),
@@ -754,7 +749,7 @@ impl Client {
             })
         });
         let table = v_flex()
-            .min_w(rems(25.))
+            .min_w(rems(31.))
             .when(!has_rows && page == 0, |table| {
                 table.child(detail("No variables. Add a variable or use Bulk Edit."))
             })
@@ -768,11 +763,11 @@ impl Client {
                             .py_2()
                             .text_xs()
                             .text_color(palette.muted)
-                            .child(div().w(px(44.)).flex_none().child("Status"))
-                            .child(div().min_w_0().flex_1().child("Key"))
-                            .child(div().min_w_0().flex_1().child("Value"))
-                            .child(div().w(rems(5.)).flex_none().child("Visibility"))
-                            .child(div().w(rems(6.75)).flex_none()),
+                            .child(status_cell().child("Status"))
+                            .child(text_cell().child("Key"))
+                            .child(text_cell().child("Value"))
+                            .child(visibility_cell().child("Visibility"))
+                            .child(actions_cell()),
                     )
                     .children(rows)
             })
@@ -804,22 +799,7 @@ impl Client {
             .flex_grow()
             .flex_basis(rems(25.))
             .gap_2()
-            .child(
-                row()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if active.is_empty() {
-                                "Base environment".to_owned()
-                            } else {
-                                active.to_owned()
-                            }),
-                    )
-                    .child(detail("Active environment")),
-            )
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(scope.clone()))
             .children(self.environment_import_undo(cx))
             .child(
                 row()
@@ -877,9 +857,10 @@ impl Client {
             })
             .when(state.bulk, |editor| {
                 editor
-                    .child(label("Environment overrides"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("Environment overrides · {scope}")))
                     .child(bulk("env-override", 29))
                     .child(label("Global variables"))
+                    .child(detail("Shared by all collections and environments in this workspace."))
                     .child(bulk("global-variables", 4))
                     .child(row().child(key(
                         "EnvUI:private-bulk",
@@ -891,13 +872,11 @@ impl Client {
                     )))
                     .when(state.private_bulk, |editor| {
                         editor
-                            .child(label("Private variables"))
+                            .child(label("Private variables visible"))
+                            .child(detail("Encrypted on this device. Shared across environments. Hide before sharing your screen."))
                             .child(bulk("private", 20))
                     })
             })
-            .child(detail(
-                "Private variables are encrypted locally and shared across environments.",
-            ))
             .when(!active.is_empty(), |editor| {
                 editor.child(
                     row().child(
@@ -935,8 +914,7 @@ impl Client {
 
     pub(super) fn request_session_inputs(&self, cx: &Context<Self>) -> Div {
         let open = self.ui.session_inputs_open;
-        let palette =
-            theme::Palette::new(self.data.preferences.light, self.data.preferences.nocturne);
+        let palette = theme::Palette::new(&self.data.preferences);
         let key = |name| self.button(name, 0, name, false, cx);
         let row = || h_flex().gap_2().flex_wrap();
         v_flex()
@@ -963,7 +941,18 @@ impl Client {
                     )),
             )
             .when(open, |d| {
-                d.child(
+                let request = self.data.editor_request();
+                let destination = self.data.input_destination(request).ok()
+                    .and_then(|url| url::Url::parse(&url).ok())
+                    .map_or_else(|| "Set a valid request URL".into(), |url| url.origin().ascii_serialization());
+                d.child(div().text_sm().child(format!(
+                    "Destination · {destination} · {}",
+                    request.name,
+                )))
+                .child(div().text_sm().text_color(palette.muted).child(
+                    "Values stay in memory for this request and its exact URL until cleared or the workspace closes.",
+                ))
+                .child(
                     row()
                         .child(
                             div()
@@ -979,14 +968,21 @@ impl Client {
                         ),
                 )
                 .child(
+                    div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Bind session data")
+                )
+                .child(
                     row()
                         .child(key("Bind prompt"))
                         .child(key("Read OS"))
                         .child(key("OS info"))
                         .child(key("Bind cookie"))
                         .child(key("Text file"))
-                        .child(key("Base64 file"))
-                        .child(key("Clear inputs")),
+                        .child(key("Base64 file")),
+                )
+                .child(
+                    row().border_t_1().border_color(palette.divider).pt_2()
+                        .child(key("Clear inputs"))
+                        .child(div().text_sm().text_color(palette.muted).child("Remove all bound session inputs.")),
                 )
             })
     }

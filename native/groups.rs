@@ -11,10 +11,13 @@ fn within(value: &str, base: &str) -> bool {
 impl Workspace {
     pub(crate) fn group_target<'a>(&self, path: &'a str) -> Result<(&'a str, &'a str), String> {
         let (name, folder) = path.split_once('/').ok_or("Invalid group")?;
-        if !self.requests.iter().any(|r| {
-            r.collection == name
-                && (folder.is_empty() || within(&canonical_folder(&r.folder), folder))
-        }) {
+        if !(folder.is_empty() && self.library.empty_collections.contains(name))
+            && !self.preferences.scopes.contains_key(path)
+            && !self.requests.iter().any(|r| {
+                r.collection == name
+                    && (folder.is_empty() || within(&canonical_folder(&r.folder), folder))
+            })
+        {
             return Err("This group has changed".into());
         }
         Ok((name, folder))
@@ -22,6 +25,14 @@ impl Workspace {
 
     pub fn sidebar(&self) -> Vec<(usize, &Request)> {
         let mut ordered = self.requests.iter().enumerate().collect::<Vec<_>>();
+        let ranks = self
+            .preferences
+            .sidebar_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect::<HashMap<_, _>>();
+        let rank = |r: &Request| ranks.get(r.id.as_str()).copied().unwrap_or(usize::MAX);
         if self.preferences.group_order.is_empty() {
             let compare = |(left_index, left): &(usize, &Request),
                            (right_index, right): &(usize, &Request)| {
@@ -34,6 +45,7 @@ impl Workspace {
                             .cmp(right.folder.split('/').filter(|part| !part.is_empty()))
                     })
                     .then_with(|| right.pinned.cmp(&left.pinned))
+                    .then_with(|| rank(left).cmp(&rank(right)))
                     .then_with(|| left_index.cmp(right_index))
             };
             if !ordered.is_sorted_by(|left, right| compare(left, right).is_le()) {
@@ -73,9 +85,28 @@ impl Workspace {
                     (rank, name)
                 })
                 .collect::<Vec<_>>();
-            (key, !r.pinned)
+            (key, !r.pinned, rank(r))
         });
         ordered
+    }
+
+    pub fn place_request(&mut self, id: &str, target: Option<(&str, bool)>) {
+        let mut order = self
+            .sidebar()
+            .into_iter()
+            .filter(|(_, r)| r.id != id)
+            .map(|(_, r)| r.id.clone())
+            .collect::<Vec<_>>();
+        let pos = target
+            .and_then(|(other, after)| {
+                order
+                    .iter()
+                    .position(|s| s == other)
+                    .map(|i| i + usize::from(after))
+            })
+            .unwrap_or(order.len());
+        order.insert(pos, id.into());
+        self.preferences.sidebar_order = order;
     }
 
     pub fn shift_group(&mut self, path: &str, up: bool) -> Result<(), String> {
@@ -155,6 +186,11 @@ impl Workspace {
             }
         }
     }
+    pub fn keep_empty(&mut self, name: &str) {
+        if !self.requests.iter().any(|r| r.collection == name) {
+            self.library.empty_collections.insert(name.into());
+        }
+    }
     pub fn retire_collection(&mut self, name: &str) {
         self.library.empty_collections.remove(name);
         let p = &mut self.preferences;
@@ -176,10 +212,11 @@ impl Workspace {
     pub fn reserved_collection(&self, name: &str) -> bool {
         let p = &self.preferences;
         let prefix = format!("{name}/");
-        p.scopes
-            .keys()
-            .chain(p.environments.keys())
-            .any(|key| key.starts_with(&prefix))
+        self.library.empty_collections.contains(name)
+            || p.scopes
+                .keys()
+                .chain(p.environments.keys())
+                .any(|key| key.starts_with(&prefix))
             || p.selected_env.contains_key(name)
             || p.saved_cookies.contains_key(name)
     }
@@ -400,6 +437,9 @@ impl Workspace {
                 .collect();
             self.detach_history(|id| ids.contains(id));
             self.requests.retain(|r| !ids.contains(&r.id));
+            self.preferences
+                .sidebar_order
+                .retain(|id| !ids.contains(id));
             self.tokens.retain(|id, _| !ids.contains(id));
             self.preferences
                 .socket_messages

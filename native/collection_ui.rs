@@ -24,21 +24,7 @@ fn default_workspace_folder(name: &str, cloning: bool) -> Result<PathBuf, String
         Err(error) => return Err(format!("Cannot create the workspaces folder: {error}")),
     }
     let root = crate::collection::check_root(&root)?;
-    let mut name: String = name
-        .chars()
-        .take(64)
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-            ch if ch.is_control() => '-',
-            ch => ch,
-        })
-        .collect();
-    name = name
-        .trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
-        .into();
-    if !crate::files::safe_filename(&name) {
-        name = "Workspace".into();
-    }
+    let name = workspace_folder_name(name);
     for index in 1..=1000 {
         let path = if index == 1 {
             root.join(&name)
@@ -56,6 +42,24 @@ fn default_workspace_folder(name: &str, cloning: bool) -> Result<PathBuf, String
         }
     }
     Err("Choose a different workspace name or folder".into())
+}
+
+fn workspace_folder_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .take(64)
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            ch if ch.is_control() => '-',
+            ch => ch,
+        })
+        .collect();
+    let name = name.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if crate::files::safe_filename(name) {
+        name.into()
+    } else {
+        "Workspace".into()
+    }
 }
 
 fn clone_folder_name(url: &str) -> Result<String, String> {
@@ -104,6 +108,12 @@ fn watched_path(path: &Path) -> bool {
                 .is_some_and(|e| e.eq_ignore_ascii_case("yaml")))
 }
 
+enum RepositoryAction {
+    Create,
+    Clone,
+    Connect(Option<Box<Workspace>>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Collections,
@@ -116,9 +126,10 @@ pub(super) struct State {
     pub page: Option<Page>,
     pub window: Option<AnyWindowHandle>,
     pub(super) mode: &'static str,
-    connect_root: Option<String>,
+    pub(super) connect_root: Option<String>,
     pub(super) recent: Vec<model::RecentWorkspace>,
     search_subscription: Option<Subscription>,
+    preview_inputs: Vec<(EntityId, Subscription)>,
     workspace_options: bool,
     new_git: bool,
     workspace_draft: Option<WorkspaceDraft>,
@@ -133,22 +144,57 @@ pub(super) struct State {
 struct WorkspaceDraft {
     root: Option<String>,
     mode: &'static str,
-    path: String,
-    url: String,
     options: bool,
     git_menu: Option<&'static str>,
 }
 
 impl Client {
-    pub(super) fn save_workspace_draft(&mut self, cx: &App) {
+    pub(super) fn prepare_collection_preview(&mut self, cx: &mut Context<Self>) {
+        let inputs = match self.collections.page {
+            Some(Page::Collections) if self.collections.mode == "Collection:create" => {
+                vec![&self.fields[12], &self.fields[40]]
+            }
+            Some(Page::Manage) if self.ui.manage_section == 2 => vec![&self.fields[30]],
+            Some(Page::Workspace) if self.collections.mode != "Workspace:menu" => {
+                vec![
+                    &self.clone_chooser.workspace_folder,
+                    &self.fields[25],
+                    &self.clone_chooser.workspace_name,
+                ]
+            }
+            _ => vec![],
+        };
+        if self
+            .collections
+            .preview_inputs
+            .iter()
+            .map(|(id, _)| *id)
+            .eq(inputs.iter().map(|input| input.entity_id()))
+        {
+            return;
+        }
+        self.collections.preview_inputs = inputs
+            .into_iter()
+            .map(|input| {
+                (
+                    input.entity_id(),
+                    cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    }),
+                )
+            })
+            .collect();
+    }
+
+    pub(super) fn save_workspace_draft(&mut self) {
         if self.ui.active_tool == Some(Tool::Workspace)
             && self.collections.page == Some(Page::Workspace)
         {
             self.collections.workspace_draft = Some(WorkspaceDraft {
                 root: self.workspace_root(),
                 mode: self.collections.mode,
-                path: self.fields[12].read(cx).value().to_string(),
-                url: self.fields[25].read(cx).value().to_string(),
                 options: self.collections.workspace_options,
                 git_menu: self.git_ui.settings.then_some(self.git_ui.menu),
             });
@@ -185,9 +231,6 @@ impl Client {
         self.git_ui.show_diff = false;
         if let Some(menu) = draft.git_menu {
             self.git_ui.menu = menu;
-        }
-        for (index, value) in [(12, draft.path), (25, draft.url)] {
-            self.fields[index].update(cx, |input, cx| input.set_value(value, window, cx));
         }
         Ok(())
     }
@@ -414,10 +457,15 @@ impl Client {
             let (result, library, base) = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.collections.saving = false;
+                let empty = std::mem::take(&mut app.data.library.empty_collections);
                 app.data.library = library;
+                if app.collections.dirty {
+                    app.data.library.empty_collections = empty;
+                }
                 app.data.base = base;
                 match result {
                     Ok(()) => {
+                        app.storage_settings = Default::default();
                         app.saved = if !app.collections.dirty
                             && app.data.history.len() > history_db::PAGE
                             && fingerprint(&app.data) == saved
@@ -432,6 +480,9 @@ impl Client {
                             app.schedule_save(cx)
                         } else {
                             if app.message == previous_message
+                                && (app.ui.active_tool != Some(Tool::Settings)
+                                    || app.message.is_empty()
+                                    || app.message == "Saving changes…")
                                 && app.job.is_none()
                                 && app.confirm.is_none()
                             {
@@ -486,7 +537,7 @@ impl Client {
                 | "Extract query"
                 | "Body type"
                 | "Choose method"
-                | "Protocol"
+                | "Choose protocol"
                 | "Choose env"
                 | "Use env"
                 | "Remove env"
@@ -542,6 +593,7 @@ impl Client {
             .ok_or("Open a workspace first")?;
         let binding = workspace_git::Binding::open(&binding.root)?;
         self.data.reload_workspace(binding, paths)?;
+        self.refresh_visible_home(cx);
         self.sidebar = Default::default();
         self.invalidate_palette();
         self.load_editor(self.data.selected, window, cx);
@@ -563,6 +615,7 @@ impl Client {
             .get(self.data.selected)
             .is_none_or(|r| r.collection == name);
         self.data.apply_reload(name, collection, data)?;
+        self.refresh_visible_home(cx);
         if active {
             self.load_editor(self.data.selected, window, cx);
         }
@@ -623,7 +676,17 @@ impl Client {
         self.install_reload(&name, next, data, window, cx)
     }
 
+    fn check_network_draft(&self, cx: &App) -> Result<(), String> {
+        if self.settings_pending(cx) {
+            return Err(
+                "Apply or discard Network changes in Settings before switching workspaces.".into(),
+            );
+        }
+        Ok(())
+    }
+
     fn prepare_workspace_switch(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.check_network_draft(cx)?;
         if self.collections.saving
             || self.git_ui.busy()
             || self.git_ui.checking
@@ -641,17 +704,102 @@ impl Client {
         Ok(())
     }
 
-    fn switch_workspace(
+    pub(super) fn switch_workspace(
         &mut self,
         path: Option<&Path>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.switch_to_request(path, None, window, cx)
+    }
+
+    pub(super) fn switch_to_request(
+        &mut self,
+        path: Option<&Path>,
+        request: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         self.prepare_workspace_switch(cx)?;
-        let next = match path {
+        let mut next = match path {
             Some(path) => Workspace::open_workspace(path)?,
             None => Workspace::local_workspace()?,
         };
+        if let Some(id) = request {
+            let Some(index) = next.requests.iter().position(|r| r.id == id) else {
+                self.remove_stale_recent(path, id, cx)?;
+                return Err("Request no longer exists. Removed it from Home.".into());
+            };
+            next.hydrate(index)?;
+            let open = next.preferences.tabs.iter().any(|tab| tab == id);
+            if next.selected != index || !open {
+                next.selected = index;
+                if !open {
+                    next.preferences.tabs.push(id.to_owned());
+                }
+                next.save()?;
+            }
+        }
+        self.activate_workspace(next, window, cx)?;
+        if request.is_some() {
+            self.note_request();
+        }
+        Ok(())
+    }
+
+    pub(super) fn launch_standalone(
+        &mut self,
+        path: &Path,
+        recover: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.prepare_workspace_switch(cx)?;
+        let mut next = match Workspace::local_workspace() {
+            Err(error) if recover => {
+                Workspace::standalone_after_failure(path).map_err(|e| format!("{error}. {e}"))?
+            }
+            result => result?,
+        };
+        let absolute = path.canonicalize().map_err(|e| e.to_string())?;
+        let existing = next
+            .library
+            .items
+            .values()
+            .find(|c| c.root == absolute)
+            .map(|c| c.name.clone());
+        let name = if let Some(name) = existing {
+            name
+        } else {
+            let (collection, data) = Collection::open_index(&absolute)?;
+            let name = collection.name.clone();
+            next.attach(collection, data)?;
+            name
+        };
+        if let Some(index) = next.requests.iter().position(|r| r.collection == name) {
+            next.hydrate(index)?;
+            next.selected = index;
+            let id = &next.requests[index].id;
+            if !next.preferences.tabs.contains(id) {
+                next.preferences.tabs.push(id.clone());
+            }
+        }
+        next.save()?;
+        self.activate_workspace(next, window, cx)?;
+        if self.data.requests.is_empty() {
+            self.ui.collection = name;
+            self.bind_environment(window, cx);
+        }
+        Ok(())
+    }
+
+    pub(super) fn activate_workspace(
+        &mut self,
+        next: Workspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let index_error = self.save_home_index().err();
         cookies::restore(&next.preferences.saved_cookies)?;
         if let Err(e) = next.remember_workspace() {
             cookies::restore(&self.data.preferences.saved_cookies)?;
@@ -663,7 +811,10 @@ impl Client {
             .and_then(|_| next.remember_recent(None));
         let mut fresh = Self::new(Ok(next), window, cx, self.accessibility.clone());
         fresh.stream_job = self.stream_job.clone();
-        fresh.message = recents.err().unwrap_or_else(|| "Workspace opened".into());
+        fresh.message = recents
+            .err()
+            .or(index_error)
+            .unwrap_or_else(|| "Workspace opened".into());
         *self = fresh;
         Ok(())
     }
@@ -742,6 +893,7 @@ impl Client {
             next.hydrate(index)?;
         }
         self.data = next;
+        self.storage_settings = Default::default();
         self.sidebar.invalidate();
         if has_requests {
             self.open(index, window, cx);
@@ -779,6 +931,34 @@ impl Client {
             recent.push(Workspace::default().recent_workspace(None));
         }
         recent.insert(0, active);
+        // Keep the disambiguation local to the UI, never persist a decorated name.
+        let original = recent.clone();
+        for (i, item) in recent.iter_mut().enumerate() {
+            let others = original
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| *j != i && other.name.eq_ignore_ascii_case(&original[i].name));
+            if others.clone().next().is_none() {
+                continue;
+            }
+            let location = item.root.as_ref().map_or_else(
+                || "Local profile".into(),
+                |path| {
+                    let suffix = path
+                        .ancestors()
+                        .skip(1)
+                        .filter_map(|base| path.strip_prefix(base).ok())
+                        .find(|tail| {
+                            !others.clone().any(|(_, other)| {
+                                other.root.as_ref().is_some_and(|root| root.ends_with(tail))
+                            })
+                        })
+                        .unwrap_or(path);
+                    suffix.display().to_string()
+                },
+            );
+            item.name = format!("{} · {location}", item.name);
+        }
         self.collections.recent = recent;
     }
     pub(super) fn collection_action(
@@ -792,7 +972,7 @@ impl Client {
             "Collection:close" => {
                 if self.collections.page == Some(Page::Workspace) {
                     self.collections.search_subscription = None;
-                    self.clone_chooser.reset(window, cx);
+                    self.clone_chooser.workspace.reset(window, cx);
                 }
                 self.collections.page = None;
                 self.ui.drawer = None;
@@ -837,7 +1017,7 @@ impl Client {
                         .focus(window);
                     return Ok(());
                 }
-                self.clone_chooser.reset(window, cx);
+                self.clone_chooser.workspace.reset(window, cx);
                 self.load_workspace_list();
                 let search = self.clone_chooser.workspace_search.clone();
                 search.update(cx, |input, cx| input.set_value("", window, cx));
@@ -854,6 +1034,11 @@ impl Client {
                 self.git_ui.settings = false;
                 self.git_ui.visible = false;
                 self.git_ui.show_diff = false;
+            }
+            "Workspace:clear-search" => {
+                let search = &self.clone_chooser.workspace_search;
+                search.update(cx, |input, cx| input.set_value("", window, cx));
+                search.read(cx).focus_handle(cx).focus(window);
             }
             "Workspace:recent" => {
                 let path = self
@@ -883,12 +1068,24 @@ impl Client {
             }
             "Workspace:local" => return self.switch_workspace(None, window, cx),
             "Workspace:open" | "Collection:open" | "Collection:browse" => {
+                let destination = if !self.git_ui.dock.is_empty() {
+                    self.clone_chooser.git_folder.clone()
+                } else if self.collections.page == Some(Page::Workspace) {
+                    self.clone_chooser.workspace_folder.clone()
+                } else {
+                    self.fields[12].clone()
+                };
+                let from_home =
+                    action == "Workspace:open" && self.ui.active_tool == Some(Tool::Home);
                 let choose = cx.prompt_for_paths(PathPromptOptions {
                     files: false,
                     directories: true,
                     multiple: false,
                     prompt: Some(
-                        if action.starts_with("Workspace:")
+                        if from_home {
+                            "Choose workspace or collection folder"
+                        } else if action.starts_with("Workspace:")
+                            || !self.git_ui.dock.is_empty()
                             || self.collections.page == Some(Page::Workspace)
                         {
                             "Choose workspace folder"
@@ -916,7 +1113,11 @@ impl Client {
                             match result {
                                 Ok(Some(paths)) => {
                                     if let Some(path) = paths.first() {
-                                        if action == "Workspace:open" {
+                                        if from_home {
+                                            if let Err(e) = app.open_home_folder(path, window, cx) {
+                                                app.message = e;
+                                            }
+                                        } else if action == "Workspace:open" {
                                             if let Err(e) =
                                                 app.switch_workspace(Some(path), window, cx)
                                             {
@@ -927,7 +1128,7 @@ impl Client {
                                                 app.message = e
                                             }
                                         } else if let Some(s) = path.to_str() {
-                                            app.fields[12].update(cx, |i, cx| {
+                                            destination.update(cx, |i, cx| {
                                                 i.set_value(s.to_owned(), window, cx)
                                             });
                                         } else {
@@ -944,8 +1145,7 @@ impl Client {
                 })
                 .detach();
             }
-            "Collection:create" | "Workspace:new" | "Workspace:clone" | "Workspace:connect"
-            | "Collection:url" => {
+            "Collection:create" | "Workspace:new" | "Workspace:clone" | "Collection:url" => {
                 self.collections.page = Some(if action == "Collection:create" {
                     Page::Collections
                 } else {
@@ -956,23 +1156,20 @@ impl Client {
                 self.ui.drawer = None;
                 self.git_ui.show_diff = false;
                 self.collections.mode = action;
-                if !matches!(action, "Collection:url" | "Collection:create") {
-                    self.clone_chooser.reset(window, cx);
+                if action != "Collection:create" {
+                    self.clone_chooser.workspace.reset(window, cx);
                     self.collections.workspace_options = false;
                 }
-                if action == "Workspace:connect" {
-                    self.flush_collection(cx)?;
-                    self.collections.connect_root = self.workspace_root();
-                }
-                if action != "Collection:url"
-                    && !(action == "Collection:create"
-                        && self.ui.tools.iter().any(|t| t.tool == Tool::Collections))
+                if matches!(action, "Workspace:new" | "Workspace:clone") {
+                    self.clone_chooser
+                        .workspace_folder
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                    self.fields[25].update(cx, |s, cx| s.set_value("", window, cx));
+                } else if action == "Collection:create"
+                    && !self.ui.tools.iter().any(|t| t.tool == Tool::Collections)
                 {
                     self.fields[12].update(cx, |s, cx| s.set_value("", window, cx));
-                    self.fields[25].update(cx, |s, cx| s.set_value("", window, cx));
-                    if action == "Collection:create"
-                        && let Some(name) = &self.fields.0[40]
-                    {
+                    if let Some(name) = &self.fields.0[40] {
                         name.update(cx, |s, cx| s.set_value("", window, cx));
                     }
                 }
@@ -1004,7 +1201,12 @@ impl Client {
                 return self.clone_chooser_action(action, index, window, cx);
             }
             "Collection:submit" => {
-                let path = PathBuf::from(self.fields[12].read(cx).value().trim());
+                let destination = if self.collections.mode == "Collection:create" {
+                    &self.fields[12]
+                } else {
+                    &self.clone_chooser.workspace_folder
+                };
+                let path = PathBuf::from(destination.read(cx).value().trim());
                 let url = self.fields[25].read(cx).value().trim().to_owned();
                 match self.collections.mode {
                     "Workspace:new" => {
@@ -1029,7 +1231,13 @@ impl Client {
                         };
                         let binding = workspace_git::Binding::create(&path, &name)?;
                         if self.collections.new_git {
-                            self.start_repository(binding.root, String::new(), false, window, cx)?;
+                            self.start_repository(
+                                binding.root,
+                                String::new(),
+                                RepositoryAction::Create,
+                                window,
+                                cx,
+                            )?;
                         } else {
                             self.switch_workspace(Some(&binding.root), window, cx)?;
                         }
@@ -1060,45 +1268,12 @@ impl Client {
                         self.ui.tools.retain(|t| t.tool != Tool::Collections);
                         self.return_to_request();
                     }
-                    "Workspace:connect" => {
-                        if self.collections.connect_root != self.workspace_root() {
-                            return Err("Workspace changed. Open Connect again.".into());
-                        }
-                        let path = if let Some(root) = self.workspace_root() {
-                            PathBuf::from(root)
-                        } else {
-                            self.flush_collection(cx)?;
-                            let binding = workspace_git::Binding::new(&path)?;
-                            if self
-                                .data
-                                .library
-                                .items
-                                .values()
-                                .any(|item| binding.root.starts_with(&item.root))
-                            {
-                                return Err(
-                                    "Choose a workspace folder outside existing collections".into(),
-                                );
-                            }
-                            let mut draft = self.data.clone();
-                            draft.hydrate_all()?;
-                            draft.library.items.clear();
-                            draft.library.binding = Some(binding.clone());
-                            draft.save()?;
-                            self.data = draft;
-                            self.sidebar.invalidate();
-                            self.load_editor(self.data.selected, window, cx);
-                            self.saved = fingerprint(&self.data);
-                            binding.root
-                        };
-                        self.start_repository(path, url, false, window, cx)?;
-                    }
                     "Workspace:clone" | "Collection:url" => {
                         self.prepare_workspace_switch(cx)?;
                         if url.is_empty() {
                             return Err("Select a repository or enter its Git URL".into());
                         }
-                        self.start_repository(path, url, true, window, cx)?;
+                        self.start_repository(path, url, RepositoryAction::Clone, window, cx)?;
                     }
                     _ => return Err("Choose a collection action".into()),
                 }
@@ -1107,15 +1282,88 @@ impl Client {
         }
         Ok(())
     }
+    pub(super) fn connect_workspace(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.workspace_root().is_none() {
+            self.check_network_draft(cx)?;
+        }
+        let path = PathBuf::from(self.clone_chooser.git_folder.read(cx).value().trim());
+        self.flush_collection(cx)?;
+        if self.collections.connect_root != self.workspace_root() {
+            return Err("Workspace changed. Open Connect again.".into());
+        }
+        let (path, draft) = if let Some(root) = self.workspace_root() {
+            (PathBuf::from(root), None)
+        } else {
+            let binding = workspace_git::Binding::new(&path)?;
+            if self
+                .data
+                .library
+                .items
+                .values()
+                .any(|item| binding.root.starts_with(&item.root))
+            {
+                return Err("Choose a workspace folder outside existing collections".into());
+            }
+            self.save_home_index()?;
+            let draft = self.data.copy_to_workspace(binding.clone())?;
+            (binding.root, Some(Box::new(draft)))
+        };
+        self.start_repository(path, url, RepositoryAction::Connect(draft), window, cx)?;
+
+        Ok(())
+    }
+    fn install_connected_workspace(
+        &mut self,
+        draft: Workspace,
+        original: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.capture(cx);
+        self.check_network_draft(cx)?;
+        if fingerprint(&self.data) != original {
+            return Err("Local workspace changed. Open the prepared folder to continue.".into());
+        }
+        draft.remember_workspace()?;
+        self.clear_undo();
+        self.data = draft;
+        self.storage_settings = Default::default();
+        self.home.last_used.clear();
+        if self.ui.active_tool == Some(Tool::Home) {
+            self.reload_home(cx);
+        }
+        self.watch_collections(cx);
+        self.sidebar.invalidate();
+        self.load_editor(self.data.selected, window, cx);
+        self.saved = fingerprint(&self.data);
+        Ok(())
+    }
+
     fn start_repository(
         &mut self,
         path: PathBuf,
         url: String,
-        clone: bool,
+        action: RepositoryAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         use git_ops::Action;
+        let clone = matches!(action, RepositoryAction::Clone);
+        let connecting = matches!(action, RepositoryAction::Connect(_));
+        let creating = matches!(action, RepositoryAction::Create);
+        let account = if clone && self.collections.mode == "Workspace:clone" {
+            self.clone_chooser.workspace.selected_account(&url)?
+        } else if connecting && !url.is_empty() {
+            self.clone_chooser.dock.selected_account(&url)?
+        } else {
+            None
+        };
+        let original = fingerprint(&self.data);
         let path = if clone {
             let path = if path.as_os_str().is_empty() {
                 default_workspace_folder(&clone_folder_name(&url)?, true)?
@@ -1127,12 +1375,11 @@ impl Client {
             crate::collection::check_root(&path)?
         };
         let folder = path.to_str().ok_or("Invalid workspace folder")?.to_owned();
-        let account = if self.collections.mode == "Workspace:clone" {
-            self.clone_chooser_account(&url)
-        } else {
-            None
-        };
-        let creating = self.collections.mode == "Workspace:new";
+        let branch = self
+            .git_ui
+            .probe
+            .as_ref()
+            .and_then(|p| p.selected().map(str::to_owned));
         let initialize = creating || self.git_ui.branch.is_none();
         if !initialize && !clone && url.is_empty() {
             return Err("Enter the new remote URL".into());
@@ -1155,7 +1402,13 @@ impl Client {
                     run(Action::Init)?;
                 }
                 if !url.is_empty() {
-                    run(Action::SetRemote(url))?;
+                    git_ops::connect_remote(
+                        &folder,
+                        &url,
+                        account.as_deref(),
+                        branch.as_deref(),
+                        &cancel,
+                    )?;
                 }
             }
             Ok::<_, String>(path)
@@ -1168,6 +1421,12 @@ impl Client {
                     let Some(cancelled) = app.finish_job(&stop) else {
                         return;
                     };
+                    if connecting {
+                        app.git_ui.invalidate_remote();
+                        app.git_ui.remote = None;
+                        app.git_ui.repository = None;
+                        app.close_git_dock();
+                    }
                     match result {
                         _ if cancelled => app.message = "Cancelled".into(),
                         Err(e) => app.message = e,
@@ -1177,11 +1436,16 @@ impl Client {
                                     app.message = format!("Could not open workspace: {e}")
                                 }
                             } else {
-                                app.forget_workspace_draft();
-                                app.collections.page = None;
-                                app.git_ui.visible = true;
-                                app.git_ui.settings = false;
+                                if let RepositoryAction::Connect(Some(draft)) = action
+                                    && let Err(e) = app
+                                        .install_connected_workspace(*draft, original, window, cx)
+                                {
+                                    app.message = e;
+                                    cx.notify();
+                                    return;
+                                }
                                 app.git_ui.menu = "";
+                                app.git_ui.output.clear();
                                 app.message = "Git connected".into();
                             }
                         }
@@ -1198,7 +1462,7 @@ impl Client {
     pub(super) fn workspace_view(&self, cx: &Context<Self>) -> Div {
         let state = &self.collections;
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let busy = self.job.is_some();
         let key = |action, label: &'static str, active| self.button(action, 0, label, active, cx);
         let field = |i: usize, input: &Entity<InputState>| {
@@ -1229,31 +1493,39 @@ impl Client {
                 .value()
                 .trim()
                 .to_lowercase();
-            let recent =
-                v_flex().id("workspace-recent").children(
-                    state
-                        .recent
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, item)| {
-                            item.name.to_lowercase().contains(&query)
-                                || item.root.as_ref().is_some_and(|path| {
-                                    path.to_string_lossy().to_lowercase().contains(&query)
-                                })
-                        })
-                        .map(|(i, item)| {
-                            self.button("Workspace:recent", i, item.name.clone(), i == 0, cx)
-                                .w_full()
-                                .h_8()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div().pr_2().text_xs().text_color(palette.muted).child(
-                                        item.branch.clone().unwrap_or_else(|| "Local".into()),
-                                    ),
-                                )
-                        }),
-                );
+            let matches = state.recent.iter().enumerate().filter(|(_, item)| {
+                item.name.to_lowercase().contains(&query)
+                    || item
+                        .root
+                        .as_ref()
+                        .is_some_and(|path| path.to_string_lossy().to_lowercase().contains(&query))
+            });
+            let recent = v_flex()
+                .id("workspace-recent")
+                .when(matches.clone().next().is_none(), |d| {
+                    d.child(div().px_2().text_sm().text_color(palette.muted).child(
+                        if query.is_empty() {
+                            "No recent workspaces."
+                        } else {
+                            "No workspaces match your search."
+                        },
+                    ))
+                })
+                .children(matches.map(|(i, item)| {
+                    self.button("Workspace:recent", i, item.name.clone(), i == 0, cx)
+                        .w_full()
+                        .min_h_8()
+                        .whitespace_normal()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .pr_2()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child(item.branch.clone().unwrap_or_else(|| "Local".into())),
+                        )
+                }));
             return root.child(
                 panel()
                     .child(
@@ -1267,12 +1539,43 @@ impl Client {
                             .flex_wrap()
                             .gap_2()
                             .child(key("Workspace:new", "New workspace", false))
-                            .child(key("Workspace:open", "Open folder", false))
-                            .child(key("Workspace:clone", "Open from Git", false))
                             .child(key("Workspace:settings", "Workspace settings", false))
                             .when(busy, |d| d.child(key("Cancel", "Cancel", false))),
                     )
-                    .child(field(65, &self.clone_chooser.workspace_search))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(palette.secondary_text)
+                                    .child("Open existing"),
+                            )
+                            .child(key("Workspace:open", "Open folder", false))
+                            .child(key("Workspace:clone", "Open from Git", false)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(field(65, &self.clone_chooser.workspace_search)),
+                            )
+                            .when(
+                                !self
+                                    .clone_chooser
+                                    .workspace_search
+                                    .read(cx)
+                                    .value()
+                                    .is_empty(),
+                                |row| {
+                                    row.child(key("Workspace:clear-search", "Clear search", false))
+                                },
+                            ),
+                    )
                     .child(
                         div()
                             .pt_1()
@@ -1307,7 +1610,12 @@ impl Client {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().min_w_0().flex_1().child(field(12, &self.fields[12])))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .child(field(12, &self.clone_chooser.workspace_folder)),
+                        )
                         .child(
                             key("Collection:browse", "Browse", false)
                                 .border_1()
@@ -1315,7 +1623,7 @@ impl Client {
                         ),
                 )
         };
-        let provider = self.clone_provider();
+        let provider = self.clone_chooser.workspace.provider();
         let welcome = state.mode == "Workspace:clone" && provider.is_none();
         let provider_button = |action, label, active| {
             key(action, label, active).when(welcome, |b| {
@@ -1350,22 +1658,6 @@ impl Client {
                             .child(folder())
                     }),
                 "Create workspace",
-            ),
-            "Workspace:connect" => (
-                "Connect workspace",
-                v_flex()
-                    .gap_2()
-                    .child(if self.git_ui.branch.is_some() { "Paste the team repository URL" } else { "Team repository URL (optional). Leave blank to save versions on this device." })
-                    .child(field(25, &self.fields[25]))
-                    .when(self.workspace_root().is_none(), |d| {
-                        d.child("Copies public collection YAML into an empty folder.")
-                            .child(folder())
-                    }),
-                if self.git_ui.branch.is_some() {
-                    "Connect team repository"
-                } else {
-                    "Connect workspace"
-                },
             ),
             _ => (
                 "Open from Git",
@@ -1410,13 +1702,57 @@ impl Client {
                     .when(state.mode == "Collection:url" || provider.is_some(), |body| {
                         body.child(key(
                             "Workspace:clone-options",
-                            if state.workspace_options { "Hide folder" } else if !self.fields[12].read(cx).value().is_empty() { "Change selected folder" } else { "Choose a different folder" },
+                            if state.workspace_options { "Hide folder" } else if !self.clone_chooser.workspace_folder.read(cx).value().is_empty() { "Change selected folder" } else { "Choose a different folder" },
                             state.workspace_options,
                         ))
                     })
                     .when(state.workspace_options, |body| body.child(folder())),
                 if state.mode == "Workspace:clone" { "Open workspace" } else { "Clone and open" },
             ),
+        };
+        let destination = self.clone_chooser.workspace_folder.read(cx).value();
+        let remote = self.fields[25].read(cx).value();
+        let direction = match state.mode {
+            "Workspace:new" => Some(if destination.trim().is_empty() {
+                let name = self.clone_chooser.workspace_name.read(cx).value();
+                model::workspace_path().ok()
+                    .and_then(|path| Some(path.parent()?.join("workspaces")))
+                    .map_or_else(
+                        || "Creates a folder in your local workspaces.".into(),
+                        |root| {
+                            if name.trim().is_empty() {
+                                format!("Creates a named workspace folder under {}.", root.display())
+                            } else {
+                                let path = root.join(workspace_folder_name(name.trim()));
+                                format!("Creates a workspace in {}. A numeric suffix is added if the folder exists.", path.display())
+                            }
+                        },
+                    )
+            } else {
+                format!("Creates a workspace in {}.", destination.trim())
+            }),
+            "Collection:url" | "Workspace:clone" if !welcome => {
+                let source = if state.mode == "Workspace:clone" {
+                    if provider == Some(true) {
+                        "Selected GitLab repository"
+                    } else {
+                        "Selected GitHub repository"
+                    }
+                } else if Path::new(remote.trim()).is_absolute() {
+                    "Local Git repository"
+                } else {
+                    "HTTPS Git repository"
+                };
+                let folder = if destination.trim().is_empty() {
+                    "new folder in your local workspaces"
+                } else {
+                    destination.trim()
+                };
+                Some(format!(
+                    "{source} → {folder}. Choose an empty folder when using a custom destination."
+                ))
+            }
+            _ => None,
         };
         root.child(
             panel()
@@ -1428,6 +1764,14 @@ impl Client {
                         .child(title),
                 )
                 .child(body)
+                .when_some(direction, |d, direction| {
+                    d.child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.secondary_text)
+                            .child(direction),
+                    )
+                })
                 .when(!self.message.is_empty(), |d| {
                     d.child(
                         div()
@@ -1458,7 +1802,7 @@ impl Client {
 
     pub(super) fn collection_page(&self, page: Page, cx: &Context<Self>) -> impl IntoElement {
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let title = match page {
             Page::Workspace => "Workspaces",
             Page::Collections => "New collection",
@@ -1473,23 +1817,25 @@ impl Client {
         self.accessibility
             .pane(pane, "collection-page", cx)
             .overflow_y_scroll()
-            .child(
-                h_flex()
-                    .px_5()
-                    .py_3()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(palette.divider)
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .when(self.job.is_some() || self.confirm.is_some(), |d| {
-                        d.child(self.button("Cancel", 1, "Cancel", false, cx))
-                    }),
-            )
+            .when(page != Page::Manage, |d| {
+                d.child(
+                    h_flex()
+                        .px_5()
+                        .py_3()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.divider)
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .when(self.job.is_some() || self.confirm.is_some(), |d| {
+                            d.child(self.button("Cancel", 1, "Cancel", false, cx))
+                        }),
+                )
+            })
             .child(
                 v_flex()
                     .w_full()
@@ -1504,53 +1850,363 @@ impl Client {
             )
     }
 
-    fn collection_settings(&self, cx: &Context<Self>) -> Div {
-        if self.ui.manage_section == 3 {
-            return self.collection_cookies(cx);
+    pub(super) fn manage_action(
+        &mut self,
+        action: &'static str,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.job.is_some() || self.dialog {
+            return Err("Finish the current operation first".into());
         }
-        let content = v_flex().w_full().gap_3().text_sm();
-        if self.ui.manage_section == 2 {
-            return content
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Variables for {}", self.edited_scope)),
-                )
-                .child(
-                    self.accessibility
-                        .field(30, self.fields[30].read(cx).focus_handle(cx), "")
-                        .child(Input::new(&self.fields[30])),
-                )
-                .child(h_flex().child(self.button("Save", 0, "Save", false, cx)));
+        if action == "Manage:auth" {
+            let owner = self.data.editor_request().collection.clone();
+            return self.manage_collection(&owner, 1, None, window, cx);
         }
-
-        let collection = &self.data.editor_request().collection;
-        let request_count = self
+        if action == "Manage:open" {
+            let scope = self
+                .sidebar
+                .fold_paths
+                .get(index)
+                .ok_or("Group changed")?
+                .clone();
+            let (name, folder) = self.data.group_target(&scope)?;
+            if self.ui.active_tool == Some(Tool::Manage) && self.edited_scope == scope {
+                return Ok(());
+            }
+            let section = self
+                .ui
+                .tools
+                .iter()
+                .find(|t| {
+                    t.tool == Tool::Manage && t.name == name && t.scope.as_ref() == Some(&scope)
+                })
+                .map_or(2, |t| t.section);
+            return self.manage_collection(
+                name,
+                section,
+                (!folder.is_empty()).then_some(scope.as_str()),
+                window,
+                cx,
+            );
+        }
+        if self.ui.active_tool != Some(Tool::Manage) {
+            return Err("Open collection settings first".into());
+        }
+        if action == "Manage:usage" {
+            self.auth_ui.usage_page = index;
+            return Ok(());
+        }
+        if action == "Manage:request" {
+            if self
+                .data
+                .requests
+                .get(index)
+                .is_none_or(|r| r.collection != self.ui.collection)
+            {
+                return Err("Request changed".into());
+            }
+            return self.navigate("Select", index, window, cx);
+        }
+        if matches!(action, "Manage:path" | "Manage:copy") {
+            let path = self
+                .data
+                .library
+                .items
+                .get(&self.ui.collection)
+                .ok_or("No linked folder")?
+                .root
+                .clone();
+            if action == "Manage:copy" {
+                clipboard::copy(window, path.to_str().ok_or("Invalid folder path")?)?;
+                self.message = "Copied collection path".into();
+            } else {
+                if !path.is_dir() {
+                    return Err("Collection folder is unavailable".into());
+                }
+                cx.open_with_system(&path);
+            }
+            return Ok(());
+        }
+        self.check_auth_switch(cx)?;
+        let scope = self.edited_scope.clone();
+        self.tree.popup = Some(("Tree:menu", window.mouse_position(), scope));
+        self.ui.drawer = None;
+        match action {
+            "Manage:menu" => Ok(()),
+            "Manage:rename" => {
+                self.tree_action("Tree:rename", 0, window, cx)?;
+                self.tree.header_edit = true;
+                Ok(())
+            }
+            "Manage:delete" => self.tree_action("Tree:delete", 0, window, cx),
+            _ => Err("Unknown collection command".into()),
+        }
+    }
+    pub(super) fn manage_header(&self, p: &theme::Palette, cx: &Context<Self>) -> Div {
+        let path = &self.edited_scope;
+        let title = path.trim_end_matches('/');
+        let folder = !path.ends_with('/');
+        let mut count = 0;
+        let mut folders = std::collections::HashSet::new();
+        let prefix = format!("{title}/");
+        for r in self
             .data
             .requests
             .iter()
-            .filter(|request| &request.collection == collection)
-            .count();
-        content
+            .filter(|r| r.collection == self.ui.collection)
+        {
+            let scope = Workspace::scope(r);
+            if !folder || scope == *path || scope.starts_with(&prefix) {
+                count += 1;
+            }
+            let mut child = scope.as_str();
+            while let Some((parent, leaf)) = child.rsplit_once('/') {
+                if child.starts_with(&prefix) && !leaf.is_empty() {
+                    folders.insert(child.to_owned());
+                }
+                child = parent;
+            }
+        }
+        folders.extend(
+            self.data
+                .preferences
+                .scopes
+                .keys()
+                .filter(|s| s.starts_with(&prefix) && s.len() > prefix.len())
+                .cloned(),
+        );
+        let editing =
+            self.tree.header_edit && self.tree.edit.as_ref().is_some_and(|(_, s)| s == path);
+        let name = if editing {
+            let field = &self.fields[31];
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    self.accessibility
+                        .field(31, field.read(cx).focus_handle(cx), "")
+                        .flex_1()
+                        .child(Input::new(field)),
+                )
+                .child(self.button("Tree:apply", 0, "Apply", false, cx))
+                .child(self.button("Tree:cancel", 0, "Cancel", false, cx))
+        } else {
+            h_flex().flex_1().min_w_0().child(
+                self.button("Manage:rename", 0, title.replace('/', "  /  "), false, cx)
+                    .border_0()
+                    .bg(transparent_black())
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .flex_shrink(),
+            )
+        };
+        v_flex()
+            .px_4()
+            .pt_2()
+            .gap_1()
+            .flex_none()
+            .border_b_1()
+            .border_color(p.divider)
             .child(
                 h_flex()
                     .gap_2()
-                    .child("Requests")
-                    .child(request_count.to_string()),
+                    .child(controls::icon("folder"))
+                    .child(name)
+                    .child(div().text_xs().text_color(p.muted).child(format!(
+                        "{count} request{} · {} folder{}",
+                        if count == 1 { "" } else { "s" },
+                        folders.len(),
+                        if folders.len() == 1 { "" } else { "s" }
+                    )))
+                    .child(self.button("Manage:menu", 0, "Collection actions", false, cx)),
             )
-            .when_some(self.collection_root(), |content, folder| {
-                content.child(v_flex().gap_1().child("Collection folder").child(folder))
+            .child(
+                h_flex().gap_1().flex_wrap().children(
+                    [
+                        (2, "Variables"),
+                        (1, "Authentication"),
+                        (3, "Cookies"),
+                        (0, "Settings"),
+                    ]
+                    .into_iter()
+                    .filter(|(i, _)| !folder || matches!(i, 0 | 2))
+                    .map(|(i, label)| {
+                        let active = self.ui.manage_section == i;
+                        let count = match i {
+                            2 => Some(
+                                self.fields[30]
+                                    .read(cx)
+                                    .value()
+                                    .lines()
+                                    .filter(|s| !s.trim_start().starts_with('#') && s.contains('='))
+                                    .count(),
+                            ),
+                            3 => Some(cookies::entries(&self.ui.collection).len()),
+                            _ => None,
+                        };
+                        self.button("Manage section", i, label, active, cx)
+                            .border_0()
+                            .rounded_none()
+                            .bg(transparent_black())
+                            .gap_1()
+                            .when_some(count, |d, n| {
+                                d.child(div().text_xs().text_color(p.muted).child(n.to_string()))
+                            })
+                            .when(
+                                i == 1
+                                    && self.data.collection_auth.contains_key(&self.ui.collection),
+                                |d| d.child(div().text_color(p.primary).child("●")),
+                            )
+                            .when(active, |d| d.border_b_2().border_color(p.primary))
+                    }),
+                ),
+            )
+    }
+    fn collection_settings(&self, cx: &Context<Self>) -> Div {
+        if self.ui.manage_section == 2 {
+            return self.variables_view(cx);
+        }
+        if self.ui.manage_section == 3 {
+            return self.cookie_view(cx);
+        }
+        let folder = !self.edited_scope.ends_with('/');
+        let name = &self.ui.collection;
+        let root = self.data.library.items.get(name);
+        let remember = self.data.preferences.saved_cookies.contains_key(name);
+        let palette = theme::Palette::new(&self.data.preferences);
+        let line = || h_flex().gap_2().flex_wrap();
+        v_flex()
+            .gap_3()
+            .text_sm()
+            .child(
+                line()
+                    .child(if folder {
+                        "Folder name"
+                    } else {
+                        "Collection name"
+                    })
+                    .child(
+                        div().font_weight(FontWeight::SEMIBOLD).child(
+                            self.edited_scope
+                                .trim_end_matches('/')
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or_default()
+                                .to_owned(),
+                        ),
+                    )
+                    .child(self.button("Manage:rename", 1, "Rename", false, cx)),
+            )
+            .when(!folder, |d| {
+                d.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Collection folder"),
+                )
+                .child(div().whitespace_normal().child(root.map_or_else(
+                    || "No linked folder".into(),
+                    |r| r.root.display().to_string(),
+                )))
+                .when(root.is_some(), |d| {
+                    d.child(
+                        line()
+                            .child(self.button("Manage:path", 0, "Open folder", false, cx))
+                            .child(self.button("Manage:copy", 0, "Copy path", false, cx)),
+                    )
+                })
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(palette.divider)
+                        .pt_3()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Cookie storage"),
+                )
+                .child(if remember {
+                    "Persistent cookies are saved encrypted on this device."
+                } else {
+                    "Cookies are kept for this session only."
+                })
+                .child(line().child(if remember {
+                    self.button("Session only", 0, "Use session only", false, cx)
+                } else {
+                    self.button(
+                        "Remember cookies",
+                        0,
+                        if self.confirm == Some("Remember cookies") {
+                            "Confirm remember cookies"
+                        } else {
+                            "Remember cookies"
+                        },
+                        false,
+                        cx,
+                    )
+                }))
             })
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(palette.divider)
+                    .pt_3()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Danger zone"),
+            )
+            .child(
+                line()
+                    .when(!folder, |d| {
+                        d.child(self.button("Clear cookies", 0, "Clear cookies", false, cx))
+                    })
+                    .child(
+                        self.button(
+                            "Manage:delete",
+                            0,
+                            if folder {
+                                "Delete folder"
+                            } else {
+                                "Delete collection"
+                            },
+                            false,
+                            cx,
+                        )
+                        .text_color(rgb(0xe36177)),
+                    ),
+            )
     }
 
     fn collection_panel(&self, cx: &Context<Self>) -> Div {
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let label = |text: &'static str| div().font_weight(FontWeight::SEMIBOLD).child(text);
         let field = |i: usize| {
             self.accessibility
                 .field(i, self.fields[i].read(cx).focus_handle(cx), "")
                 .child(Input::new(&self.fields[i]).disabled(self.job.is_some()))
+        };
+        let selected = self.fields[12].read(cx).value();
+        let name = self.fields[40].read(cx).value();
+        let destination = if selected.trim().is_empty() {
+            self.data.library.binding.as_ref().map_or_else(
+                || "Choose an empty folder to create the collection.".into(),
+                |binding| {
+                    if name.trim().is_empty() {
+                        format!(
+                            "A folder with the collection name will be created in {}.",
+                            binding.root.display()
+                        )
+                    } else {
+                        binding.child(name.trim()).map_or_else(
+                            |error| error,
+                            |path| format!("Creates a collection in {}.", path.display()),
+                        )
+                    }
+                },
+            )
+        } else {
+            format!("Creates a collection in {}.", selected.trim())
         };
         v_flex()
             .w_full()
@@ -1565,12 +2221,7 @@ impl Client {
                     .child(div().min_w_0().flex_1().child(field(12)))
                     .child(self.button("Collection:browse", 0, "Browse…", false, cx)),
             )
-            .when_some(self.data.library.binding.as_ref(), |d, binding| {
-                d.child(div().text_xs().text_color(palette.muted).child(format!(
-                    "Leave the folder blank to create it inside {}",
-                    binding.root.display()
-                )))
-            })
+            .child(div().text_xs().text_color(palette.muted).child(destination))
             .child(h_flex().child(self.button("Collection:submit", 0, "Create", false, cx)))
     }
 }

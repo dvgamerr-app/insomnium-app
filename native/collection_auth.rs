@@ -7,6 +7,7 @@ pub(crate) struct DefaultAuth {
     pub token: model::SessionToken,
     pub(crate) excluded: BTreeSet<String>,
     signed: BTreeSet<String>,
+    pub(crate) template: bool,
 }
 
 // Only serialized inside the Windows-protected profile, never in collection YAML.
@@ -17,6 +18,8 @@ pub(crate) struct SavedAuth {
     environment: String,
     origin: String,
     value: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    template: bool,
     prefix: Option<String>,
     refresh: Option<(String, String, String)>,
     expires: Option<SystemTime>,
@@ -53,6 +56,7 @@ impl SavedAuth {
                     environment: environment.to_owned(),
                     origin: token.origin.clone(),
                     value: token.value.clone(),
+                    template: auth.template,
                     prefix: token.oauth_prefix.clone(),
                     refresh: token
                         .refresh
@@ -96,6 +100,7 @@ impl SavedAuth {
                 token,
                 excluded: self.excluded,
                 signed: BTreeSet::new(),
+                template: self.template,
             },
         ))
     }
@@ -155,6 +160,7 @@ impl Workspace {
                 token,
                 excluded,
                 signed,
+                template: false,
             },
         );
     }
@@ -212,6 +218,7 @@ impl Workspace {
 pub(super) struct AuthUi {
     pub editor: Option<Editor>,
     pub oauth: bool,
+    pub usage_page: usize,
     header_override: Option<HeaderOverride>,
 }
 struct HeaderOverride {
@@ -274,6 +281,14 @@ impl Client {
     }
 
     pub(super) fn auth_override_field(&self) -> Option<&Entity<InputState>> {
+        if self.managing_collection_auth() {
+            return self
+                .auth_ui
+                .editor
+                .as_ref()
+                .filter(|e| e.kind != 2)
+                .map(|e| &e.token);
+        }
         self.header_override().map(|draft| &draft.value)
     }
 
@@ -317,6 +332,31 @@ impl Client {
         Ok(())
     }
 
+    pub(super) fn open_auth_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.data.auth_choices.contains_key(&self.ui.collection)
+            || self
+                .data
+                .library
+                .empty_collections
+                .contains(&self.ui.collection)
+        {
+            return Ok(());
+        }
+        self.change_collection_auth("Auth setup", 0, window, cx)?;
+        if let Some(editor) = &self.auth_ui.editor {
+            cx.subscribe(&editor.site, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify()
+                }
+            })
+            .detach();
+        }
+        Ok(())
+    }
     pub(super) fn change_collection_auth(
         &mut self,
         action: &str,
@@ -415,6 +455,7 @@ impl Client {
                     })
                 {
                     self.auth_ui = Default::default();
+                    self.open_auth_editor(window, cx)?;
                     self.message = "Kept the saved credential.".into();
                     return Ok(());
                 }
@@ -426,7 +467,11 @@ impl Client {
                 }
                 let value = if editor.kind == 0 {
                     let token = raw.strip_prefix("Bearer ").unwrap_or(raw);
-                    if token.contains(char::is_whitespace) {
+                    if token.is_empty()
+                        || (!token.contains("{{")
+                            && !token.contains("{%")
+                            && token.contains(char::is_whitespace))
+                    {
                         return Err("Enter a single Bearer token.".into());
                     }
                     format!("Bearer {token}")
@@ -445,6 +490,8 @@ impl Client {
                     },
                     &self.signing,
                 );
+                self.data.collection_auth.get_mut(&scope).unwrap().template =
+                    raw.contains("{{") || raw.contains("{%");
                 self.auth_ui = Default::default();
             }
             "Auth clear" => {
@@ -458,7 +505,10 @@ impl Client {
                 }
                 self.auth_ui = Default::default();
             }
-            "Auth back" => self.auth_ui = Default::default(),
+            "Auth back" => {
+                self.auth_ui = Default::default();
+                self.open_auth_editor(window, cx)?;
+            }
             "Auth cancel override" => self.auth_ui.header_override = None,
             "Auth apply override" => {
                 let draft = self
@@ -547,6 +597,9 @@ impl Client {
             "Auth save" | "Auth adopt" | "Auth clear" | "Auth choice"
         ) {
             self.save_auth(action == "Auth clear", cx)?;
+            if self.managing_collection_auth() {
+                self.open_auth_editor(window, cx)?;
+            }
         }
         Ok(())
     }
@@ -575,10 +628,136 @@ impl Client {
     fn has_request_auth(&self, cx: &App) -> bool {
         self.fields[34].read(cx).text().len() > 0
             || self.fields[1].read(cx).value().lines().any(|line| {
-                line.split_once(':')
+                line.split_once([':', '='])
                     .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("authorization"))
             })
     }
+    pub(super) fn collection_auth_save_scope(&self, cx: &App) -> Option<Div> {
+        let editor = self.auth_ui.editor.as_ref()?;
+        let collection = &self.data.editor_request().collection;
+        let origin = editor
+            .origin(cx)
+            .unwrap_or_else(|_| "Enter a valid HTTP(S) origin".into());
+        Some(
+            v_flex()
+                .gap_1()
+                .text_sm()
+                .child(format!("{collection} · {origin} · All environments"))
+                .when(self.data.collection_auth.contains_key(collection), |d| {
+                    d.child("Saving replaces the credential currently stored for this collection.")
+                }),
+        )
+    }
+    pub(super) fn auth_usage(&self, cx: &Context<Self>) -> Div {
+        let name = &self.ui.collection;
+        let saved = self.data.collection_auth.get(name);
+        let site = self
+            .auth_ui
+            .editor
+            .as_ref()
+            .and_then(|e| e.origin(cx).ok())
+            .or_else(|| saved.map(|s| s.token.origin.clone()));
+        let page = self.auth_ui.usage_page;
+        let mut counts = [0usize; 4];
+        let mut rows = Vec::new();
+        let mut n = 0;
+        for (i, r) in self
+            .data
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| &r.collection == name)
+        {
+            let mode = if !r.auth.trim().is_empty()
+                || self
+                    .signing
+                    .get(&r.id)
+                    .is_some_and(|s| !s.trim().is_empty())
+                || r.headers.lines().any(|s| {
+                    s.split_once(':')
+                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("authorization"))
+                }) {
+                1
+            } else if r.lazy || r.headers.contains("{{") || r.headers.contains("{%") {
+                3
+            } else if !matches!(r.kind.as_str(), "HTTP" | "GraphQL")
+                || saved.is_some_and(|d| d.excluded.contains(&r.id))
+                || self
+                    .data
+                    .preferences
+                    .pending_no_auth
+                    .get(name)
+                    .is_some_and(|s| s.contains(&r.id))
+            {
+                2
+            } else if r.url.contains("{{") || r.url.contains("{%") {
+                3
+            } else if site.is_some() && origin(&r.url) == site {
+                0
+            } else {
+                2
+            };
+            counts[mode] += 1;
+            if n / review::PAGE_SIZE == page {
+                rows.push((i, r, mode));
+            }
+            n += 1;
+        }
+        let labels = ["Inherit", "Custom", "None", "Check on send"];
+        let mut view = v_flex().gap_2().mt_3().text_sm().max_w(px(760.));
+        if n == 0 {
+            return view;
+        }
+        view = view
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Request access · preview for this origin"),
+            )
+            .child(
+                h_flex().gap_3().flex_wrap().children(
+                    counts
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(i, n)| *i != 3 || *n > 0)
+                        .map(|(i, n)| div().child(format!("{}  {n}", labels[i]))),
+                ),
+            )
+            .children(rows.into_iter().map(|(i, r, mode)| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        self.button(
+                            "Manage:request",
+                            i,
+                            format!("{}   {}", r.request_badge(), r.name),
+                            false,
+                            cx,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .justify_start()
+                        .border_0(),
+                    )
+                    .child(labels[mode])
+            }));
+        if n > review::PAGE_SIZE {
+            view = view.child(
+                h_flex()
+                    .gap_2()
+                    .when(page > 0, |d| {
+                        d.child(self.button("Manage:usage", page - 1, "Previous", false, cx))
+                    })
+                    .child(format!("{} / {}", page + 1, n.div_ceil(review::PAGE_SIZE)))
+                    .when((page + 1) * review::PAGE_SIZE < n, |d| {
+                        d.child(self.button("Manage:usage", page + 1, "Next", false, cx))
+                    }),
+            )
+        }
+        view
+    }
+
     pub(super) fn collection_auth_view(&self, cx: &Context<Self>) -> Div {
         let r = self.data.editor_request();
         let scope = r.collection.clone();
@@ -587,11 +766,27 @@ impl Client {
         let row = || h_flex().flex_wrap().gap_2();
         let panel = v_flex().w_full().gap_2().text_sm();
         if self.managing_collection_auth() {
+            if self
+                .data
+                .library
+                .empty_collections
+                .contains(&self.ui.collection)
+            {
+                return panel.child("Add a request to choose an authentication origin.");
+            }
             let panel = panel
                 .max_w(px(760.))
                 .pt_4()
-                .child("One credential for all environments in this collection.")
-                .child("Only sent to the saved origin (scheme, host and port).");
+                .child(
+                    self.accessibility.auth_status(
+                        default
+                            .map(|d| format!("{} · {}", d.status(), d.token.origin))
+                            .unwrap_or_else(|| "Not set".to_owned()),
+                    ),
+                )
+                .child(
+                    "Only sent to the allowed origin. Credentials are encrypted on this device.",
+                );
             if let Some(choices) = self.data.auth_choices.get(&scope) {
                 return panel
                     .child("Choose a saved credential. This replaces the other saved defaults.")
@@ -630,10 +825,13 @@ impl Client {
                     .child(Input::new(field).disabled(self.job.is_some()))
             };
             return panel
-                .child("Encrypted on this device")
-                .child("Origin")
+                .child(
+                    row()
+                        .child("Authentication type")
+                        .child(button("Auth types", KINDS[e.kind])),
+                )
+                .child("Allowed origin")
                 .child(input(69, &e.site))
-                .child(row().child(button("Auth types", KINDS[e.kind])))
                 .when(self.ui.drawer == Some("Auth types"), |d| {
                     d.child(
                         v_flex().items_start().gap_1().children(
@@ -649,14 +847,20 @@ impl Client {
                     } else {
                         "Authorization header value"
                     })
-                    .child(input(70, &e.token))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(input(70, &e.token)))
+                            .child(self.button("Pick tag", 3, "Insert tag", false, cx)),
+                    )
+                    .children(self.collection_auth_save_scope(cx))
                 })
                 .child(
                     row()
                         .when(e.kind != 2, |d| {
                             d.child(button("Auth save", "Save changes"))
                         })
-                        .child(button("Auth back", "Cancel"))
+                        .child(button("Auth back", "Discard"))
                         .when(default.is_some(), |d| {
                             d.child(button("Auth clear", "Remove authentication"))
                         }),
@@ -687,6 +891,21 @@ impl Client {
             usize::from(skip)
         };
         let http = matches!(r.kind.as_str(), "HTTP" | "GraphQL");
+        let source = if self.fields[34].read(cx).text().len() > 0 {
+            "Signing settings"
+        } else if local {
+            "Request Authorization header"
+        } else if value == "{{ oauth_token }}" {
+            "Request OAuth 2.0"
+        } else if value == "{{ netrc }}" {
+            "Request .netrc"
+        } else if has_saved_value {
+            "Saved request Authorization value"
+        } else if skip || default.is_none() {
+            "No authorization"
+        } else {
+            "Collection authentication"
+        };
         let status = if let Some(d) = default {
             let state = if local || !value.is_empty() {
                 "Request override"
@@ -707,13 +926,20 @@ impl Client {
             .child(
                 row()
                     .child(button("Auth mode", MODES[mode]))
-                    .when(http, |d| d.child(r.collection.clone())),
+                    .when(http, |d| d.child(r.collection.clone()).child(button("Manage:auth","Edit collection auth"))),
             )
+            .child(format!("Authorization source · {source}"))
             .when(self.ui.drawer == Some("Auth mode"), |d| {
                 d.child(
                     v_flex().items_start().gap_1()
-                    .when(has_saved_value, |d| {
-                        d.child("Inherit from collection or No Auth clears the request’s saved authorization.")
+                    .when(http, |d| {
+                        d.child(if local {
+                            "Clear the manual Authorization header or Signing settings before switching to inherited or no authentication."
+                        } else if has_saved_value {
+                            "Inherit or No Auth immediately clears the saved request authorization. Inherit uses the collection credential for its saved origin."
+                        } else {
+                            "Inherit uses the collection credential for its saved origin. No Auth excludes this request from collection authentication."
+                        })
                     })
                     .children(
                         MODES
