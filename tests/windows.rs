@@ -2705,13 +2705,15 @@ fn collection_auth_shares_on_send_and_can_be_skipped() {
     let first = uuid::Uuid::new_v4().to_string();
     let second = uuid::Uuid::new_v4().to_string();
     let third = uuid::Uuid::new_v4().to_string();
+    let other_origin = uuid::Uuid::new_v4().to_string();
     seed(
         root.path(),
         serde_json::json!({"requests":[
         {"id":first,"name":"Login","url":format!("http://{addr}/login")},
         {"id":second,"name":"Profile","url":format!("http://{addr}/profile")},
-        {"id":third,"collection":"Other","name":"Public","url":format!("http://{addr}/public")}
-    ],"selected":0,"preferences":{"tabs":[first,second,third]}}),
+        {"id":third,"collection":"Other","name":"Public","url":format!("http://{addr}/public")},
+        {"id":other_origin,"name":"External","url":"https://example.test/"}
+    ],"selected":0,"preferences":{"tabs":[first,second,third,other_origin]}}),
     );
     let environments = root.path().join("Default/environments");
     fs::create_dir_all(&environments).unwrap();
@@ -2793,6 +2795,9 @@ fn collection_auth_shares_on_send_and_can_be_skipped() {
     let ui = Controls::new(&app);
     ui.invoke("SelectTab · Public");
     check_send(&ui, None, false);
+    ui.invoke("SelectTab · External");
+    ui.open_request_authorization();
+    ui.find_prefix("Collection auth · Origin mismatch · ");
     ui.invoke("SelectTab · Profile");
     ui.find("Tab · Environment · QA");
     check_send(&ui, Some("bearer fixture-shared"), true);

@@ -879,6 +879,7 @@ impl Client {
             });
         let pending = self.header_override();
         let has_saved_value = !value.trim().is_empty();
+        let http = matches!(r.kind.as_str(), "HTTP" | "GraphQL");
         let mode = if pending.is_some() {
             2
         } else if self.auth_ui.oauth || value == "{{ oauth_token }}" {
@@ -888,9 +889,15 @@ impl Client {
         } else if !value.is_empty() || local {
             2
         } else {
-            usize::from(skip)
+            usize::from(skip || !http)
         };
-        let http = matches!(r.kind.as_str(), "HTTP" | "GraphQL");
+        let url = self.fields[9].read(cx).value();
+        let templated = url.contains("{{") || url.contains("{%");
+        let inherited = !templated && self.data.inherited_auth(r, &url).is_some();
+        let mismatch = http
+            && !templated
+            && !inherited
+            && origin(&url).is_some_and(|o| default.is_some_and(|d| o != d.token.origin));
         let source = if self.fields[34].read(cx).text().len() > 0 {
             "Signing settings"
         } else if local {
@@ -903,14 +910,24 @@ impl Client {
             "Saved request Authorization value"
         } else if skip || default.is_none() {
             "No authorization"
-        } else {
+        } else if !http {
+            "No authorization · Collection auth unavailable for this protocol"
+        } else if templated {
+            "Collection auth depends on the resolved origin"
+        } else if mismatch {
+            "No authorization · Collection origin mismatch"
+        } else if inherited {
             "Collection authentication"
+        } else {
+            "No authorization · Check the request URL"
         };
         let status = if let Some(d) = default {
             let state = if local || !value.is_empty() {
                 "Request override"
             } else if skip {
                 "Disabled for this request"
+            } else if mismatch {
+                "Origin mismatch"
             } else if d.token.expires.is_some_and(|t| t <= Instant::now()) {
                 "Expired · refresh OAuth"
             } else {
