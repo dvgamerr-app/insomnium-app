@@ -3048,7 +3048,7 @@ impl Client {
             && let Some(cancel) = self.job.take()
         {
             cancel.store(true, Ordering::Relaxed);
-            self.clone_chooser.loading_accounts = false;
+            self.clone_chooser.workspace.loading_accounts = false;
         }
         if self.job.is_some() && self.message_tag_action(action, index) {
             self.capture(cx);
@@ -5398,16 +5398,26 @@ impl Client {
         )
     }
     fn can_switch_provider(&self, action: &str) -> bool {
-        self.clone_chooser.loading_accounts
+        self.clone_chooser.workspace.loading_accounts
             && self.collections.mode == "Workspace:clone"
             && matches!(action, "Collection:gitlab" | "Collection:url")
     }
 
     fn command_enabled(&self, action: &str, index: usize) -> bool {
+        if matches!(
+            action,
+            "Choose method" | "Custom method" | "Apply method" | "Change type"
+        ) && !self.data.editor_request().uses_http_method()
+        {
+            return false;
+        }
         if self.can_switch_provider(action) {
             return true;
         }
-        if action == "Git:quick" {
+        if action == "Dock:close" {
+            return !self.dialog;
+        }
+        if matches!(action, "Git:quick" | "Dock:sync") {
             return self.git_ui.remote.is_some()
                 && !self.data.preferences.git_disconnected
                 && !self.git_ui.visible
@@ -5421,7 +5431,19 @@ impl Client {
         if self.git_ui.checking
             && matches!(
                 action,
-                "Git:sync"
+                "Dock:commit"
+                    | "Dock:commit-push"
+                    | "Dock:pull"
+                    | "Dock:push"
+                    | "Dock:checkout"
+                    | "Dock:branches"
+                    | "Dock:diff"
+                    | "Dock:history"
+                    | "Dock:new-branch"
+                    | "Dock:refresh"
+                    | "Dock:connect"
+                    | "Dock:setup"
+                    | "Git:sync"
                     | "Git:checkout"
                     | "Git:merge"
                     | "Git:fetch"

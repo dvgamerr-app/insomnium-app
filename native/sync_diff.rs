@@ -32,14 +32,21 @@ fn excerpt(text: &str, max_lines: usize) -> Div {
         .when(text.lines().nth(max_lines).is_some(), |d| {
             d.child(format!("Preview limited to {max_lines} lines"))
         })
+        .when(text.lines().take(max_lines).any(long_line), |d| {
+            d.child("Long lines are shortened in this preview")
+        })
+}
+
+fn long_line(text: &str) -> bool {
+    text.chars().nth(8192).is_some()
 }
 
 fn version_label(theirs: bool, text: &str) -> &'static str {
     match (theirs, text.is_empty()) {
-        (false, false) => "Your version",
-        (true, false) => "Team version",
-        (false, true) => "Your version (deleted)",
-        (true, true) => "Team version (deleted)",
+        (false, false) => "Yours",
+        (true, false) => "Team",
+        (false, true) => "Yours · Delete file",
+        (true, true) => "Team · Delete file",
     }
 }
 
@@ -75,7 +82,7 @@ fn query_rows(request: Option<&Request>) -> Option<Vec<(&str, String)>> {
         .collect()
 }
 
-fn query_table(diff: &Diff, palette: &theme::Palette, light: bool) -> Option<Div> {
+fn query_table(diff: &Diff, palette: &theme::Palette, light: bool) -> Option<(Div, bool)> {
     let before = query_rows(diff.before_request.as_ref())?;
     let after = query_rows(diff.after_request.as_ref())?;
     let removed_color = theme::method("DELETE", light);
@@ -94,7 +101,7 @@ fn query_table(diff: &Diff, palette: &theme::Palette, light: bool) -> Option<Div
             .border_color(palette.divider)
             .child(code(key).flex_1().px_3().py_2())
             .child(
-                code(before.unwrap_or("—"))
+                code(&before.map_or_else(|| "—".into(), |value| format!("− {value}")))
                     .flex_1()
                     .px_3()
                     .py_2()
@@ -103,7 +110,7 @@ fn query_table(diff: &Diff, palette: &theme::Palette, light: bool) -> Option<Div
                     .text_color(removed_color),
             )
             .child(
-                code(after.unwrap_or("—"))
+                code(&after.map_or_else(|| "—".into(), |value| format!("+ {value}")))
                     .flex_1()
                     .px_3()
                     .py_2()
@@ -135,22 +142,26 @@ fn query_table(diff: &Diff, palette: &theme::Palette, light: bool) -> Option<Div
             }
         }
     }
-    Some(
+    let limited = differing.clone().nth(200).is_some()
+        || differing.take(200).any(|(left, right)| {
+            left.into_iter()
+                .chain(right)
+                .any(|(key, value)| long_line(key) || long_line(value))
+        });
+    Some((
         v_flex()
             .gap_2()
             .child(title("Query parameters"))
-            .child(table)
-            .when(differing.count() > 200, |d| {
-                d.child("Preview limited to 200 changed positions")
-            }),
-    )
+            .child(table),
+        limited,
+    ))
 }
 
 impl Client {
     pub(super) fn sync_diff(&self, cx: &Context<Self>) -> Div {
         let ui = &self.git_ui;
         let preferences = &self.data.preferences;
-        let palette = theme::Palette::new(preferences.light, preferences.nocturne);
+        let palette = theme::Palette::new(preferences);
         let path = ui.path.as_deref().unwrap_or_default();
         let close = self.button("Git:close-diff", 0, "×", false, cx).text_xl();
         let content = v_flex().w_full().gap_4().p_6();
@@ -281,7 +292,7 @@ impl Client {
                         })
                     })),
             )
-            .child(self.sync_diff_section(diff, tab, &palette))
+            .child(self.sync_diff_section(diff, tab, &palette, cx))
             .when(!ui.revision, |d| {
                 d.child(
                     h_flex()
@@ -340,7 +351,13 @@ impl Client {
             })
     }
 
-    fn sync_diff_section(&self, diff: &Diff, tab: usize, palette: &theme::Palette) -> Div {
+    fn sync_diff_section(
+        &self,
+        diff: &Diff,
+        tab: usize,
+        palette: &theme::Palette,
+        cx: &Context<Self>,
+    ) -> Div {
         if tab == YAML {
             return h_flex()
                 .gap_3()
@@ -363,11 +380,19 @@ impl Client {
         let query = (tab == 1 && diff.request)
             .then(|| query_table(diff, palette, light))
             .flatten();
-        let fields = diff
-            .fields
-            .iter()
-            .filter(|field| field.tab == tab && query.is_none());
-        if fields.clone().next().is_none() && query.is_none() {
+        if let Some((table, limited)) = query {
+            return content.child(table).when(limited, |d| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child("Preview limited to 200 changed positions and shortened long lines.")
+                        .child(self.button("Git:diff-tab", YAML, "Review YAML", false, cx)),
+                )
+            });
+        }
+        let fields = diff.fields.iter().filter(|field| field.tab == tab);
+        if fields.clone().next().is_none() {
             return content.child(
                 div()
                     .text_color(palette.muted)
@@ -391,21 +416,38 @@ impl Client {
                 )
                 .child(excerpt(text, 200).flex_1())
         };
+        let mut limited = fields.clone().nth(4000).is_some();
         for field in fields.take(4000) {
             let name = if field.name.eq_ignore_ascii_case("url") {
                 "URL"
             } else {
                 &field.name
             };
+            let before = field.text(false);
+            let after = field.text(true);
+            limited |= [&before, &after].into_iter().any(|text| {
+                text.lines().nth(200).is_some()
+                    || text.lines().any(|line| {
+                        long_line(line) || line == "Preview limited to 200 changed lines"
+                    })
+            });
             content = content.child(
                 v_flex()
                     .gap_1()
                     .child(title(short(name)))
-                    .child(shade(&field.text(false), false))
-                    .child(shade(&field.text(true), true)),
+                    .child(shade(&before, false))
+                    .child(shade(&after, true)),
             );
         }
-        content.children(query)
+        content.when(limited, |d| {
+            d.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child("This section has a shortened preview.")
+                    .child(self.button("Git:diff-tab", YAML, "Review YAML", false, cx)),
+            )
+        })
     }
 
     fn conflict_preview(&self, text: &str, max_lines: usize, palette: &theme::Palette) -> Div {
@@ -474,7 +516,11 @@ impl Client {
                     version_label(theirs, &text)
                 };
                 let summary = if field.is_some() {
-                    excerpt(&text, 200)
+                    if text.is_empty() {
+                        div().text_color(palette.muted).child("Empty value")
+                    } else {
+                        excerpt(&text, 200)
+                    }
                 } else if raw && !text.is_empty() {
                     excerpt(&text, 4000)
                 } else {
@@ -550,6 +596,13 @@ impl Client {
             .iter()
             .filter(|field| field.theirs.is_none())
             .count();
+        let unresolved = if manual.is_some() || ui.review_whole.is_some() {
+            0
+        } else if diff.semantic() {
+            pending
+        } else {
+            1
+        };
         let result = if ui.review_advanced || ui.review_whole.is_some() {
             Self::review_result(ui, diff)
         } else {
@@ -587,6 +640,12 @@ impl Client {
                     .child(close),
             )
             .child(div().text_sm().text_color(palette.muted).child(breadcrumb))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(palette.secondary_text)
+                    .child(format!("{path} · {unresolved} choices remaining")),
+            )
             .child(diff.summary())
             .child(self.conflict_choices(None, diff, ui.review_advanced && use_yaml, palette, cx))
             .child(h_flex().child(self.button(
@@ -610,14 +669,14 @@ impl Client {
                             .child(self.button(
                                 "Git:review-section",
                                 tab * 2,
-                                "Use mine",
+                                "Use Yours",
                                 false,
                                 cx,
                             ))
                             .child(self.button(
                                 "Git:review-section",
                                 tab * 2 + 1,
-                                "Use team version",
+                                "Use Team",
                                 false,
                                 cx,
                             )),
@@ -660,7 +719,19 @@ impl Client {
                         }),
                 )
                 .when(diff.fields.len() > 200, |d| {
-                    d.child("Showing up to 200 fields. Use YAML to review the remainder.")
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child("Showing up to 200 fields.")
+                            .child(self.button(
+                                "Git:review-version-mode",
+                                1,
+                                "Review YAML",
+                                false,
+                                cx,
+                            )),
+                    )
                 });
         }
         content
@@ -730,9 +801,6 @@ impl Client {
                                 d.child(panel(palette).child(excerpt(text, 4000)))
                             }
                             Ok(text) => d.child(self.conflict_preview(text, 200, palette)),
-                            Err(_) if pending > 0 && !use_yaml => {
-                                d.child(format!("{pending} choices remaining"))
-                            }
                             Err(_) => d.child("Choose a version to preview the result."),
                         }),
                 )

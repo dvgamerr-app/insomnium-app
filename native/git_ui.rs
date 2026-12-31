@@ -4,6 +4,8 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct GitUi {
+    pub(super) dock: &'static str,
+    pub(super) probe: Option<git_dock::Probe>,
     pub(super) visible: bool,
     pub(super) show_diff: bool,
     pub(super) quick_sync: bool,
@@ -26,6 +28,7 @@ pub(super) struct GitUi {
     generated: Option<String>,
     pub(super) root: Option<String>,
     pub(super) branch: Option<String>,
+    pub(super) upstream: Option<String>,
     pub(super) remote: Option<String>,
     pub(super) tracking: Option<(usize, usize)>,
     pub(super) changes: Vec<git_ops::Change>,
@@ -112,6 +115,13 @@ impl GitUi {
             _ => "Update workspace".into(),
         }
     }
+    pub(super) fn invalidate_remote(&mut self) {
+        self.checked_remote = None;
+        self.checked_at = None;
+        self.offline = false;
+        self.failed = false;
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.operation.is_some()
     }
@@ -134,7 +144,7 @@ impl Client {
             }
             self.git_ui.fields_root = root.clone();
         }
-        if self.git_ui.visible
+        if (self.git_ui.visible || matches!(self.git_ui.dock, "daily" | "commit-options"))
             && self.git_ui.menu != "Git:branches"
             && !self.git_ui.settings
             && !self.git_ui.busy()
@@ -159,6 +169,10 @@ impl Client {
     }
 
     pub(super) fn git_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_status(false, cx);
+    }
+
+    fn refresh_git_status(&mut self, manual: bool, cx: &mut Context<Self>) {
         let root = self.workspace_root();
         let ui = &mut self.git_ui;
         if ui.checking && root == ui.root {
@@ -191,10 +205,9 @@ impl Client {
         ui.refresh = Some(stop.clone());
         let cancel = stop.clone();
         let folder = root.clone();
-        let check = !self.data.preferences.git_no_check
-            && !ui.merging
+        let check = !ui.merging
             && ui.remote.is_some()
-            && ui.remote != ui.checked_remote;
+            && (manual || (!self.data.preferences.git_no_check && ui.remote != ui.checked_remote));
         let remote = ui.remote.clone();
         let review_conflicts = ui.visible && !ui.settings && ui.conflict_batch.is_none();
         ui.checking = check;
@@ -245,6 +258,7 @@ impl Client {
                 match result {
                     Ok(git_ops::WorkspaceStatus {
                         branch,
+                        upstream,
                         remote,
                         tracking,
                         changes,
@@ -269,9 +283,13 @@ impl Client {
                         }
                         ui.incoming = incoming;
                         ui.outgoing = outgoing;
+                        if !check && ui.repository != repository {
+                            ui.invalidate_remote();
+                        }
                         ui.repository = repository;
                         ui.account = account;
                         ui.branch = Some(branch);
+                        ui.upstream = upstream;
                         ui.remote = remote;
                         ui.tracking = tracking;
                         ui.recent = Some(recent);
@@ -324,6 +342,7 @@ impl Client {
                         ui.conflict_batch = None;
                         ui.conflict_team = None;
                         ui.branch = None;
+                        ui.upstream = None;
                         ui.remote = None;
                         ui.tracking = None;
                         ui.recent = None;
@@ -468,7 +487,7 @@ impl Client {
     fn git_remote_name(ui: &GitUi, cx: &App) -> String {
         let field = ui.fields[0].read(cx).value();
         let remote = field.trim();
-        if remote.is_empty() {
+        if !ui.dock.is_empty() || remote.is_empty() {
             ui.remote.as_deref().unwrap_or("origin").to_owned()
         } else {
             remote.to_owned()
@@ -485,6 +504,11 @@ impl Client {
         let folder = self.workspace_root().ok_or("Open a workspace first")?;
         let resolving = label == "Resolve & sync" || matches!(action, Action::ResolveBatch { .. });
         let syncing = matches!(action, Action::Sync(_)) || resolving;
+        let transfer = syncing
+            || matches!(
+                action,
+                Action::Fetch | Action::Push | Action::Pull | Action::Commit { push: true, .. }
+            );
         let committing = matches!(action, Action::Commit { .. } | Action::FinishMerge(_));
         let merging = self.git_ui.merging;
         let reload = matches!(
@@ -536,11 +560,34 @@ impl Client {
         } else {
             Self::git_remote_name(&self.git_ui, cx)
         };
+        let current_remote = self.git_ui.remote.as_deref() == Some(remote.as_str());
+        let dock_destination = if transfer && !self.git_ui.dock.is_empty() {
+            if !current_remote {
+                return Err("Refresh Git before transferring changes.".into());
+            }
+            Some(
+                self.git_ui
+                    .repository
+                    .clone()
+                    .ok_or("Refresh Git to verify the repository first.")?,
+            )
+        } else {
+            None
+        };
         self.git_ui.output.clear();
         let stop = self.git_start(label)?;
         let cancel = stop.clone();
         let root = folder.clone();
         let task = cx.background_executor().spawn(async move {
+            if let Some(expected) = dock_destination {
+                git_ops::verify_destination(
+                    &folder,
+                    &remote,
+                    &expected,
+                    matches!(action, Action::Push | Action::Commit { push: true, .. }),
+                    &cancel,
+                )?;
+            }
             if list_changes {
                 if merging && syncing {
                     git_ops::run(
@@ -597,7 +644,7 @@ impl Client {
                     Ok((output, paths, pending)) if !(listing && cancelled) => {
                         let conflicts = pending.is_some();
                         let ui = &mut app.git_ui;
-                        if syncing || label == "Fetch" {
+                        if transfer && current_remote {
                             ui.checked_remote = ui.remote.clone();
                             ui.checked_at = Some(std::time::Instant::now());
                             ui.failed = false;
@@ -620,6 +667,7 @@ impl Client {
                             ui.checked_remote = None;
                         }
                         if conflicts {
+                            ui.dock = "";
                             ui.menu = "";
                             ui.settings = false;
                             ui.visible = true;
@@ -633,7 +681,9 @@ impl Client {
                                 .map(str::to_owned)
                                 .collect();
                         }
-                        app.git_report(if conflicts {
+                        app.git_report(if branches && !app.git_ui.dock.is_empty() {
+                            String::new()
+                        } else if conflicts {
                             "You and your team changed the same files. Choose what to keep.".into()
                         } else if syncing && !cancelled {
                             if app.git_ui.remote.is_some() {
@@ -671,7 +721,7 @@ impl Client {
                     }
                     Ok(_) => app.git_report(format!("{label} cancelled")),
                     Err(error) => {
-                        if syncing || label == "Fetch" {
+                        if transfer && current_remote {
                             app.git_ui.failed = true;
                             app.git_ui.offline = transfer_unavailable(&error);
                         }
@@ -824,9 +874,7 @@ impl Client {
         match action {
             "Git:account" => {
                 ui.menu = action;
-                ui.fields[3].update(cx, |f, cx| {
-                    f.set_value(ui.account.clone().unwrap_or_default(), window, cx)
-                });
+                ui.fields[3].update(cx, |f, cx| f.set_value("", window, cx));
             }
             "Git:open-folder" => {
                 cx.open_with_system(std::path::Path::new(
@@ -878,12 +926,22 @@ impl Client {
             }
             "Git:refresh" => {
                 self.flush_collection(cx)?;
-                self.git_refresh(cx);
+                self.refresh_git_status(true, cx);
             }
             "Git:diff" | "Git:incoming" | "Git:outgoing" => {
                 return self.git_diff_load(action, index, window, cx);
             }
-            "Git:diff-tab" => ui.diff_tab = index.min(5),
+            "Git:diff-tab" => {
+                ui.diff_tab = index.min(api_diff::YAML);
+                if index == api_diff::YAML
+                    && ui
+                        .diff
+                        .as_ref()
+                        .is_some_and(|diff| !diff.section_visible(index, false))
+                {
+                    ui.diff_show_all = true;
+                }
+            }
             "Git:check" => {
                 let change = ui
                     .changes

@@ -69,7 +69,11 @@ pub enum Action {
     NewBranch(String),
     Merge(String),
     History,
-    SetRemote(String),
+    ConnectRemote {
+        url: String,
+        account: Option<String>,
+        branch: Option<String>,
+    },
     SetAccount(String),
     Discard(String),
     Resolve {
@@ -101,7 +105,7 @@ impl Action {
             Self::NewBranch(_) => "New branch",
             Self::Merge(_) => "Merge",
             Self::History => "History",
-            Self::SetRemote(_) => "Set remote",
+            Self::ConnectRemote { .. } => "Connect remote",
             Self::SetAccount(_) => "Set account",
             Self::Discard(_) => "Discard",
             Self::Resolve { .. } | Self::ResolveBatch { .. } => "Resolve",
@@ -483,7 +487,8 @@ impl<'a> Repository<'a> {
     fn push(&self, remote: &str) -> Result<String, String> {
         let branch = self.status()?.attached()?.to_owned();
         let oid = self.oid(&format!("refs/heads/{branch}"))?;
-        self.push_revision(remote, &branch, &oid, None)
+        let upstream = upstream_branch(self, &branch, remote)?;
+        self.push_revision(remote, &upstream, &oid, None)
     }
 
     fn push_revision(
@@ -832,12 +837,7 @@ fn work_file(root: &Path, path: &str) -> Result<Option<WorkFile>, String> {
 }
 
 fn validate_branch(root: &Path, branch: &str, cancel: &AtomicBool) -> Result<(), String> {
-    if branch.is_empty()
-        || branch.len() > 256
-        || branch.starts_with('-')
-        || branch.eq_ignore_ascii_case("HEAD")
-        || branch.chars().any(char::is_control)
-    {
+    if !valid_branch_name(branch) {
         return Err("Specify a valid Git branch name".into());
     }
     command_with_cancel(
@@ -848,6 +848,14 @@ fn validate_branch(root: &Path, branch: &str, cancel: &AtomicBool) -> Result<(),
     Ok(())
 }
 
+fn valid_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 256
+        && !branch.starts_with('-')
+        && !branch.eq_ignore_ascii_case("HEAD")
+        && !branch.chars().any(char::is_control)
+}
+
 fn existing<'a>(folder: &str, cancel: &'a AtomicBool) -> Result<Repository<'a>, String> {
     check_cancel(cancel)?;
     let root = git::repository_root(folder)?;
@@ -856,6 +864,7 @@ fn existing<'a>(folder: &str, cancel: &'a AtomicBool) -> Result<Repository<'a>, 
 
 pub struct WorkspaceStatus {
     pub branch: String,
+    pub upstream: Option<String>,
     pub remote: Option<String>,
     pub tracking: Option<(usize, usize)>,
     pub changes: Vec<Change>,
@@ -881,19 +890,17 @@ fn workspace_remote(repo: &Repository<'_>, status: &Status) -> Result<Option<Str
         return Ok(Some((*remote).into()));
     }
     let upstream = repo.command(&[
-        "for-each-ref",
-        "--format=%(upstream:remotename)",
-        &format!("refs/heads/{}", status.branch),
+        "config",
+        "--default",
+        "",
+        "--get",
+        &format!("branch.{}.remote", status.branch),
     ])?;
     let upstream = upstream.trim();
     Ok(remotes
         .contains(&upstream)
         .then(|| upstream.to_owned())
-        .or_else(|| remotes.contains(&"origin").then(|| "origin".into()))
-        .or_else(|| match remotes.as_slice() {
-            [remote] => Some((*remote).into()),
-            _ => None,
-        }))
+        .or_else(|| remotes.contains(&"origin").then(|| "origin".into())))
 }
 
 fn upstream_branch(repo: &Repository<'_>, branch: &str, remote: &str) -> Result<String, String> {
@@ -1122,6 +1129,7 @@ pub fn workspace_status(folder: &str, cancel: &AtomicBool) -> Result<WorkspaceSt
     };
     Ok(WorkspaceStatus {
         branch,
+        upstream: status.upstream,
         remote,
         tracking,
         changes,
@@ -1299,9 +1307,8 @@ fn conflict_version(text: &str, other: &str, request: Option<&crate::model::Requ
         return "Request details hidden".into();
     }
     let method = match request.method.as_str() {
-        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE" | "CONNECT" => {
-            &request.method
-        }
+        "GET" | "QUERY" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "TRACE"
+        | "CONNECT" => &request.method,
         _ => return "Keep this request".into(),
     };
     let Ok(url) = url::Url::parse(&request.url) else {
@@ -2688,7 +2695,43 @@ fn apply(
             repo.push(remote)?;
             Ok("Pushed the current branch.".into())
         }
-        Action::SetRemote(url) => repo.set_remote(remote, &url),
+        Action::ConnectRemote {
+            url,
+            account,
+            branch,
+        } => {
+            repo.no_operation()?;
+            let local = status.attached()?;
+            let branch = branch.as_deref().unwrap_or(local);
+            validate_branch(&repo.root, local, repo.cancel)?;
+            validate_branch(&repo.root, branch, repo.cancel)?;
+            let account_key = account
+                .as_deref()
+                .map(|user| {
+                    if !login::valid_account(user) {
+                        return Err("Invalid Git account name".into());
+                    }
+                    hosted_account_key(&url)
+                })
+                .transpose()?;
+            let result = repo.set_remote(remote, &url)?;
+            if let Some((key, account)) = account_key.as_deref().zip(account.as_deref()) {
+                repo.mutate(&["config", "--local", "--replace-all", key, account])?;
+            }
+            for (setting, value) in [
+                ("merge", format!("refs/heads/{branch}")),
+                ("remote", remote.to_owned()),
+            ] {
+                repo.mutate(&[
+                    "config",
+                    "--local",
+                    "--replace-all",
+                    &format!("branch.{local}.{setting}"),
+                    &value,
+                ])?;
+            }
+            Ok(result)
+        }
         Action::SetAccount(account) => repo.set_account(remote, &account),
         Action::Fetch | Action::CheckUpdates => {
             repo.fetch(remote, None)?;
@@ -2906,6 +2949,93 @@ pub fn clone_for_account(
         account.as_deref(),
         cancel,
     )
+}
+
+pub(super) fn verify_destination(
+    folder: &str,
+    remote: &str,
+    expected: &str,
+    push: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let repo = existing(folder, cancel)?;
+    if repo.remote(remote, push)?.label() != expected {
+        return Err("The Git destination differs from the displayed repository. Refresh and check the remote before continuing.".into());
+    }
+    Ok(())
+}
+
+pub fn probe_remote(
+    url: &str,
+    account: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Vec<String>, String> {
+    check_cancel(cancel)?;
+    let destination = git_remote::capture(url)?;
+    let _pinned = destination.pin()?;
+    let mut settings = destination.transport_config();
+    if let Some(user) = account {
+        if !login::valid_account(user) {
+            return Err("Invalid Git account name".into());
+        }
+        settings.push(format!("{}={user}", hosted_account_key(url)?));
+    }
+    let folder = tempfile::tempdir().map_err(|_| "Could not stage the Git remote check")?;
+    let repo = Repository::new(folder.path().to_owned(), cancel, false)?;
+    let expanded = repo.command(&["ls-remote", "--get-url", "--", url])?;
+    if git_remote::capture(expanded.trim_end_matches(['\r', '\n']))? != destination {
+        return Err("Git URL rewriting changed the remote destination".into());
+    }
+    let output = repo.execute(
+        &["ls-remote", "--symref", "--", url, "HEAD", "refs/heads/*"],
+        None,
+        None,
+        &settings,
+        false,
+    )?;
+    let mut branches = BTreeSet::new();
+    let mut default = None;
+    for line in output.lines() {
+        let (value, reference) = line
+            .split_once('\t')
+            .ok_or("Invalid Git remote reference")?;
+        if let Some(branch) = reference.strip_prefix("refs/heads/") {
+            if valid_oid(value) && valid_branch_name(branch) {
+                branches.insert(branch);
+                if branches.len() > 512 {
+                    return Err("The Git remote has more than 512 selectable branches".into());
+                }
+            }
+        } else if reference == "HEAD" {
+            default = value.strip_prefix("ref: refs/heads/").or(default);
+        }
+    }
+    let default = default.and_then(|name| branches.take(name));
+    Ok(default
+        .into_iter()
+        .chain(branches)
+        .map(str::to_owned)
+        .collect())
+}
+
+pub fn connect_remote(
+    folder: &str,
+    url: &str,
+    account: Option<&str>,
+    branch: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    run(
+        folder,
+        "origin",
+        Action::ConnectRemote {
+            url: url.into(),
+            account: account.map(str::to_owned),
+            branch: branch.map(str::to_owned),
+        },
+        cancel,
+    )
+    .map(|_| ())
 }
 
 pub fn run_with_changed_paths(

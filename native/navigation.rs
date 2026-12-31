@@ -580,7 +580,7 @@ impl Client {
             "Collection:create" => Some(Tool::Collections),
             "Collection:manage" | "Auth setup" => Some(Tool::Manage),
             "Collection:import" => Some(Tool::Import),
-            "Workspace:menu" | "Workspace:clone" | "Workspace:connect" | "Workspace:new"
+            "Workspace:menu" | "Workspace:clone" | "Workspace:new"
                 if self.collections.page.is_some() =>
             {
                 Some(Tool::Workspace)

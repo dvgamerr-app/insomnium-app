@@ -1,7 +1,7 @@
 use super::*;
 use crate::{git_ops::login, git_repos::Page};
 
-pub(super) struct State {
+pub(super) struct Picker {
     gitlab: Option<bool>,
     pub(super) loading_accounts: bool,
     accounts: Vec<String>,
@@ -11,6 +11,13 @@ pub(super) struct State {
     chosen: Option<Selection>,
     search: Entity<InputState>,
     username: Entity<InputState>,
+}
+pub(super) struct State {
+    pub(super) workspace: Picker,
+    pub(super) dock: Picker,
+    pub(super) git_url: Entity<InputState>,
+    pub(super) workspace_folder: Entity<InputState>,
+    pub(super) git_folder: Entity<InputState>,
     pub(super) workspace_name: Entity<InputState>,
     pub(super) workspace_search: Entity<InputState>,
 }
@@ -19,10 +26,24 @@ struct Selection {
     name: String,
     url: String,
     account: String,
+    gitlab: bool,
 }
 
 impl State {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Client>) -> Self {
+        Self {
+            workspace: Picker::new(window, cx),
+            dock: Picker::new(window, cx),
+            git_url: Client::editor(25, "", "Repository URL", window, cx),
+            workspace_folder: Client::editor(12, "", "Workspace folder", window, cx),
+            git_folder: Client::editor(12, "", "Workspace folder", window, cx),
+            workspace_name: Client::editor(64, "", "Workspace name", window, cx),
+            workspace_search: Client::editor(65, "", "Find workspace", window, cx),
+        }
+    }
+}
+impl Picker {
+    fn new(window: &mut Window, cx: &mut Context<Client>) -> Self {
         Self {
             gitlab: None,
             loading_accounts: false,
@@ -33,8 +54,6 @@ impl State {
             chosen: None,
             search: Client::editor(61, "", "Search repositories", window, cx),
             username: Client::editor(62, "", "GitLab username (optional)", window, cx),
-            workspace_name: Client::editor(64, "", "Workspace name", window, cx),
-            workspace_search: Client::editor(65, "", "Find workspace", window, cx),
         }
     }
 
@@ -67,18 +86,25 @@ enum Finished {
     },
 }
 
-impl Client {
-    pub(super) fn clone_chooser_account(&self, url: &str) -> Option<String> {
-        self.clone_chooser
+impl Picker {
+    pub(super) fn selected_account(&self, url: &str) -> Result<Option<String>, String> {
+        let Some(gitlab) = self.gitlab else {
+            return Ok(None);
+        };
+        let selected = self
             .chosen
             .as_ref()
-            .and_then(|selected| (selected.url == url).then(|| selected.account.clone()))
+            .filter(|s| {
+                s.url == url && s.gitlab == gitlab && self.account.as_ref() == Some(&s.account)
+            })
+            .ok_or("Select the repository again or use Git URL.")?;
+        Ok(Some(selected.account.clone()))
     }
-
-    pub(super) fn clone_provider(&self) -> Option<bool> {
-        self.clone_chooser.gitlab
+    pub(super) fn provider(&self) -> Option<bool> {
+        self.gitlab
     }
-
+}
+impl Client {
     pub(super) fn clone_chooser_action(
         &mut self,
         action: &'static str,
@@ -86,12 +112,19 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let state = &mut self.clone_chooser;
+        let in_dock = self.git_ui.dock == "provider";
+        let (state, field) = if in_dock {
+            (&mut self.clone_chooser.dock, &self.clone_chooser.git_url)
+        } else {
+            (&mut self.clone_chooser.workspace, &self.fields[25])
+        };
         if matches!(action, "Collection:github" | "Collection:gitlab") {
-            self.collections.mode = "Workspace:clone";
+            if self.git_ui.dock.is_empty() {
+                self.collections.mode = "Workspace:clone";
+            }
             state.reset(window, cx);
             state.gitlab = Some(action == "Collection:gitlab");
-            self.fields[25].update(cx, |input, cx| input.set_value("", window, cx));
+            field.update(cx, |input, cx| input.set_value("", window, cx));
             if state.gitlab == Some(true) {
                 self.message.clear();
                 state.username.read(cx).focus_handle(cx).focus(window);
@@ -113,11 +146,12 @@ impl Client {
                 .and_then(|page| page.entries.get(index))
                 .ok_or("Refresh the repository results")?;
             let account = state.account.clone().ok_or("Choose an account")?;
-            self.fields[25].update(cx, |input, cx| {
+            field.update(cx, |input, cx| {
                 input.set_value(repo.url.clone(), window, cx)
             });
             state.chosen = Some(Selection {
                 name: repo.name.clone(),
+                gitlab,
                 url: repo.url.clone(),
                 account,
             });
@@ -182,7 +216,7 @@ impl Client {
             state.page = None;
             state.account = None;
             state.chosen = None;
-            self.fields[25].update(cx, |input, cx| input.set_value("", window, cx));
+            field.update(cx, |input, cx| input.set_value("", window, cx));
         }
 
         self.message = if matches!(action, "Collection:search" | "Collection:page") {
@@ -197,7 +231,8 @@ impl Client {
         state.loading_accounts = matches!(work, Work::Accounts { add: false });
         self.job = Some(stop.clone());
         let window = window.window_handle();
-        let discovering = state.loading_accounts;
+
+        let discovering = state.loading_accounts && !in_dock;
         let cancel = stop.clone();
         let task = cx.background_executor().spawn(async move {
             match work {
@@ -218,6 +253,30 @@ impl Client {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            if in_dock
+                && action == "Collection:another"
+                && matches!(&result,Ok(Finished::Accounts(accounts)) if accounts.len()==1)
+            {
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |app, cx| {
+                        let Some(cancelled) = app.finish_job(&stop) else {
+                            return;
+                        };
+                        if cancelled || app.git_ui.dock != "provider" {
+                            app.message = "Cancelled".into();
+                        } else if let Ok(Finished::Accounts(accounts)) = result {
+                            app.clone_chooser.dock.accounts = accounts;
+                            if let Err(error) =
+                                app.clone_chooser_action("Collection:account", 0, window, cx)
+                            {
+                                app.message = error;
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+                return;
+            }
             if discovering
                 && matches!(&result, Ok(Finished::Accounts(accounts)) if accounts.is_empty())
             {
@@ -226,7 +285,7 @@ impl Client {
                         let Some(cancelled) = app.finish_job(&stop) else {
                             return;
                         };
-                        app.clone_chooser.loading_accounts = false;
+                        app.clone_chooser.workspace.loading_accounts = false;
                         if cancelled {
                             app.message = "Cancelled".into();
                         } else if let Err(error) =
@@ -243,7 +302,12 @@ impl Client {
                 let Some(cancelled) = app.finish_job(&stop) else {
                     return;
                 };
-                let state = &mut app.clone_chooser;
+                let state = if in_dock {
+                    &mut app.clone_chooser.dock
+                } else {
+                    &mut app.clone_chooser.workspace
+                };
+                let cancelled = cancelled || (in_dock && app.git_ui.dock != "provider");
                 state.loading_accounts = false;
                 app.message = match result {
                     _ if cancelled => "Cancelled".into(),
@@ -285,7 +349,11 @@ impl Client {
     }
 
     pub(super) fn clone_chooser_panel(&self, cx: &Context<Self>) -> Div {
-        let state = &self.clone_chooser;
+        let state = if self.git_ui.dock == "provider" {
+            &self.clone_chooser.dock
+        } else {
+            &self.clone_chooser.workspace
+        };
         let Some(gitlab) = state.gitlab else {
             return v_flex();
         };
@@ -324,7 +392,13 @@ impl Client {
                     "Collection:another",
                     0,
                     if state.accounts.is_empty() && state.account.is_none() {
-                        "Sign in"
+                        if self.git_ui.dock.is_empty() {
+                            "Sign in"
+                        } else if gitlab {
+                            "Sign in with GitLab"
+                        } else {
+                            "Sign in with GitHub"
+                        }
                     } else {
                         "Use another account"
                     },
@@ -352,7 +426,11 @@ impl Client {
                     v_flex()
                         .items_start()
                         .id("clone-repositories")
-                        .max_h(px(260.))
+                        .max_h(px(if self.git_ui.dock.is_empty() {
+                            260.
+                        } else {
+                            175.
+                        }))
                         .overflow_y_scroll()
                         .children(page.entries.iter().enumerate().map(|(index, repo)| {
                             let title = if repo.private {

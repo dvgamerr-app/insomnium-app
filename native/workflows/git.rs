@@ -419,8 +419,7 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
         alternate.path(),
         &["init", "--bare", "-b", &main, "--template="],
     );
-    let set_remote =
-        |url: &str| git_ops::run(folder, "origin", Action::SetRemote(url.into()), &cancel);
+    let set_remote = |url: &str| git_ops::connect_remote(folder, url, None, None, &cancel);
     let alternate_url = alternate.path().to_str().unwrap();
     set_remote(alternate_url).unwrap();
     assert_eq!(run(root, &["remote", "get-url", "origin"]), alternate_url);
@@ -434,6 +433,11 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
         Some("HTTPS https://github.com/example/workspace.git")
     );
     let bare_url = bare.to_str().unwrap();
+    assert!(
+        git_ops::probe_remote(bare_url, None, &cancel)
+            .unwrap()
+            .is_empty()
+    );
     set_remote(bare_url).unwrap();
     assert_eq!(
         run(root, &["remote", "get-url", "--push", "origin"]),
@@ -449,8 +453,14 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
     assert!(status().outgoing.is_empty());
     apply(Action::Push);
     run(bare, &["branch", "release", &base]);
+    assert_eq!(
+        git_ops::probe_remote(bare_url, None, &cancel).unwrap(),
+        [main.as_str(), "release"]
+    );
     apply(Action::Fetch);
-    run(root, &["branch", "--set-upstream-to=origin/release", &main]);
+    git_ops::connect_remote(folder, bare_url, None, Some("release"), &cancel).unwrap();
+    assert_eq!(run(root, &["branch", "--show-current"]), main);
+    assert_eq!(run(root, &["rev-parse", "HEAD"]), merged);
     let ahead: usize = run(root, &["rev-list", "--count", &format!("{base}..{merged}")])
         .parse()
         .unwrap();

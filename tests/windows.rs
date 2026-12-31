@@ -991,10 +991,15 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     ui.assert_no_control_prefix("Collection:source");
     ui.find("Workspace · workspace");
     ui.assert_no_control_prefix("Git:branches");
-    ui.invoke("Git:toggle · Saved locally");
+    ui.invoke_prefix("Dock:open · Saved locally · main");
+    ui.invoke("Dock:branches · main");
+    ui.invoke("Dock:checkout · workspace-topic");
+    ui.find("Dock:branches · workspace-topic");
+    ui.invoke("Dock:all · View all changes");
     ui.invoke("Git:advanced · Advanced");
-    ui.invoke("Git:branches · ⑂ main ▾");
-    ui.invoke("Git:checkout · workspace-topic");
+    ui.invoke("Git:branches · ⑂ workspace-topic ▾");
+    ui.find("Git:checkout · main");
+    ui.invoke("Git:advanced · Back to advanced");
     wait_for("checked out workspace-topic", || {
         (git(&["branch", "--show-current"]).trim() == "workspace-topic").then_some(())
     });
@@ -1028,7 +1033,10 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
         git(&["diff", "--name-only"]).lines().collect::<Vec<_>>(),
         ["Alpha/request-0.yaml", "Beta/request-1.yaml"]
     );
-    ui.invoke("Git:toggle · Save version (2)");
+    ui.invoke_prefix("Dock:open · Save version (2) · ");
+    ui.find("Dock:diff · Alpha/request-0.yaml");
+    ui.find("Dock:commit · Commit all (2)");
+    ui.invoke("Dock:all · View all changes");
     ui.find("Git:sync · Save version");
     ui.assert_no_control_prefix("Commit message");
     ui.invoke("Git:edit-message · Edit message");
@@ -1069,10 +1077,12 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
         ["Alpha/request-0.yaml", "Beta/request-1.yaml"]
     );
     ui.invoke("Close tool · Close Sync Changes");
-    ui.open_collection_section("Beta", "Tree:variables · Variables");
+    ui.open_collection_section("Beta", "Variables");
+    ui.invoke("Var:bulk · Bulk Edit");
     ui.find("Group variables");
-    ui.open_collection_section("Alpha", "Tree:variables · Variables");
+    ui.open_collection_section("Alpha", "Variables");
     ui.invoke("Tool · Beta");
+    ui.invoke("Var:bulk · Bulk Edit");
     ui.find("Group variables");
     ui.invoke("Close tool · Close Beta");
     ui.assert_tool_page("Alpha");
@@ -1086,7 +1096,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     let reopened = Session::open(root.path());
     let ui = Controls::new(&reopened);
     ui.invoke("Select · GET  Alpha request");
-    ui.find("Git:toggle · Saved locally");
+    ui.find_prefix("Dock:open · Saved locally · ");
     assert_eq!(git(&["branch", "--show-current"]).trim(), "workspace-topic");
     let alpha = read_yaml(&workspace.join("Alpha/request-0.yaml")).unwrap();
     let beta = read_yaml(&workspace.join("Beta/request-1.yaml")).unwrap();
@@ -1112,9 +1122,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     fs::create_dir(&destination).unwrap();
     let app = Session::open(clean.path());
     let ui = Controls::new(&app);
-    ui.invoke_prefix("Workspace · ");
-    ui.invoke("Workspace:menu · Manage workspaces");
-    ui.invoke("Workspace:clone · Open from Git");
+    ui.invoke("Clone from Git");
     ui.invoke("Collection:url · Git URL");
     ui.focus("Git clone URL");
     ui.assert_tool_page("Workspace");
@@ -1125,7 +1133,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     ui.invoke("Collection:submit · Clone and open");
     ui.find("Select · GET  Alpha request");
     ui.find("Select · GET  Beta request");
-    ui.find("Git:quick · ✓ Synced");
+    ui.find_prefix("Dock:open · ✓ Synced · ");
     assert_eq!(
         git_at(&destination, &["branch", "--show-current"]).trim(),
         "workspace-topic"
@@ -1163,10 +1171,11 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
         git_at(&destination, &["diff", "--name-only"]).trim(),
         "Alpha/request-0.yaml"
     );
-    ui.find("Git:toggle · Details");
+    ui.find_prefix("Dock:open · ↻ Sync (1) · ");
     let before_sync = git_at(&destination, &["rev-parse", "HEAD"]);
-    ui.invoke("Git:quick · ↻ Sync (1)");
-    ui.find("Git:quick · ↻ Working…");
+    ui.invoke_prefix("Dock:open · ↻ Sync (1) · ");
+    ui.invoke("Dock:sync · Sync now");
+    ui.find_prefix("Dock:open · ↻ Working… · ");
     ui.assert_no_control_prefix("Git:commit");
     ui.assert_no_control_prefix("Commit message");
     ui.assert_no_control_prefix("Git:sync · Sync now");
@@ -1176,7 +1185,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     wait_for("one-click team update", || {
         (git_at(&remote, &["rev-parse", "refs/heads/workspace-topic"]) != before_sync).then_some(())
     });
-    ui.find("Git:quick · ✓ Synced");
+    ui.find_prefix("Dock:open · ✓ Synced · ");
     assert_eq!(
         git_at(&destination, &["rev-parse", "HEAD"]),
         git_at(&remote, &["rev-parse", "refs/heads/workspace-topic"])
@@ -1194,10 +1203,45 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     let ui = Controls::new(&reopened);
     ui.find("Select · GET  Alpha request");
     ui.find("Select · GET  Beta request");
-    ui.find("Git:quick · ✓ Synced");
+    ui.find_prefix("Dock:open · ✓ Synced · ");
     assert_eq!(
         git_at(&destination, &["branch", "--show-current"]).trim(),
         "workspace-topic"
+    );
+    let other = clean.path().join("alternate.git");
+    git_at(
+        clean.path(),
+        &[
+            "clone",
+            "--bare",
+            remote.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let before = git_at(&other, &["rev-parse", "refs/heads/workspace-topic"]);
+    git_at(
+        &destination,
+        &["remote", "add", "alternate", other.to_str().unwrap()],
+    );
+    ui.invoke_prefix("Dock:open · ✓ Synced · ");
+    ui.invoke("Dock:all · View all changes");
+    ui.invoke("Git:advanced · Advanced");
+    ui.focus("Source Control remote");
+    reopened.type_text("alternate");
+    ui.invoke("Close tool · Close Sync Changes");
+    ui.focus("Request URL");
+    reopened.type_text("origin-only");
+    reopened.command(0, 2);
+    ui.invoke_prefix("Dock:open · ↻ Sync (1) · ");
+    ui.invoke("Dock:commit-options · ⌄");
+    ui.invoke("Dock:commit-push · Commit all (1) & Push");
+    wait_for("published to displayed remote", || {
+        (git_at(&remote, &["rev-parse", "refs/heads/workspace-topic"]) != before).then_some(())
+    });
+    ui.find_prefix("Dock:open · ✓ Synced · ");
+    assert_eq!(
+        git_at(&other, &["rev-parse", "refs/heads/workspace-topic"]),
+        before
     );
     drop(ui);
     reopened.exit();
@@ -1231,33 +1275,35 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
 
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.invoke_prefix("Workspace · ");
-    ui.invoke("Workspace:menu · Manage workspaces");
-    ui.invoke("Workspace:clone · Open from Git");
+    ui.invoke("Clone from Git");
     ui.invoke("Collection:url · Git URL");
     ui.focus("Git clone URL");
     app.type_text(remote.to_str().unwrap());
     ui.assert_no_control_prefix("Workspace folder");
     ui.invoke("Collection:submit · Clone and open");
     ui.find("Select · GET  List users");
-    ui.find("Git:quick · ✓ Synced");
+    ui.find_prefix("Dock:open · ✓ Synced · ");
     let local = |args: &[&str]| git_at(&checkout, args);
     assert_eq!(local(&["branch", "--show-current"]).trim(), "team-default");
     local(&["config", "--local", "user.name", "Teammate"]);
     local(&["config", "--local", "user.email", "user@example.test"]);
-    drop(ui);
-    app.exit();
-
     let mut request = read_yaml(&peer.join(path)).unwrap();
     request["url"] = serde_json::json!("https://example.test/v3/users");
     write_yaml(&peer.join(path), &request);
     git(&["commit", "-am", "Team URL"]);
     git(&["push", remote.to_str().unwrap(), "team-default"]);
     let team_head = git(&["rev-parse", "HEAD"]);
+    ui.invoke_prefix("Dock:open · ✓ Synced · ");
+    ui.invoke("Dock:refresh · ↻");
+    ui.find("Dock:pull · Pull (1)");
+    assert_eq!(local(&["rev-parse", "origin/team-default"]), team_head);
+    drop(ui);
+    app.exit();
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.find("Git:quick · ↓ Updates (1)");
-    ui.invoke("Git:toggle · Details");
+    ui.find_prefix("Dock:open · ↓ Updates (1) · ");
+    ui.invoke_prefix("Dock:open · ");
+    ui.invoke("Dock:all · View all changes");
     ui.invoke("Git:incoming · GET   List users");
     ui.find("Git:diff-tab · Overview");
     ui.invoke("Git:close-diff · Done");
@@ -1270,7 +1316,7 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     local(&["remote", "set-url", "origin", unavailable.to_str().unwrap()]);
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.find("Git:quick · Offline");
+    ui.find_prefix("Dock:open · Offline · ");
     ui.find("SelectTab · List users");
     ui.focus("Request URL");
     app.type_text("offline-edit");
@@ -1282,18 +1328,19 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
             .contains("offline-edit")
             .then_some(())
     });
-    ui.invoke("Git:toggle · Details");
+    ui.invoke_prefix("Dock:open · ");
+    ui.invoke("Dock:all · View all changes");
     ui.invoke("Git:edit-message · Edit message");
     ui.focus("Commit message");
     app.type_text("custom-note");
     ui.invoke("Git:sync · Sync now");
-    ui.find("Git:quick · ↻ Working…");
+    ui.find_prefix("Dock:open · ↻ Working… · ");
     wait_for("local commit", || {
         local(&["log", "-1", "--format=%s"])
             .contains("custom-note")
             .then_some(())
     });
-    ui.find("Git:quick · Offline");
+    ui.find_prefix("Dock:open · Offline · ");
     let mine = local(&["rev-parse", "HEAD"]);
     local(&["remote", "set-url", "origin", remote.to_str().unwrap()]);
     ui.invoke("Git:sync · Sync now");
@@ -1329,7 +1376,7 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     wait_for("resolved merge shared", || {
         (git_at(&remote, &["rev-parse", "HEAD"]) != team_head).then_some(())
     });
-    ui.find("Git:quick · ✓ Synced");
+    ui.find_prefix("Dock:open · ✓ Synced · ");
     assert_eq!(local(&["rev-parse", "HEAD^1"]), mine);
     assert_eq!(local(&["rev-parse", "HEAD^2"]), team_head);
     assert_eq!(
@@ -1366,11 +1413,17 @@ fn source_control_connects_multiple_collections_to_an_empty_workspace() {
     ui.invoke_prefix("Workspace · ");
     ui.invoke("Workspace:settings · Workspace settings");
     ui.assert_tool_page("Workspace");
-    ui.invoke("Workspace:connect · Connect workspace");
+    ui.invoke("Workspace:connect · Set up Git");
+    ui.invoke("Dock:close · ×");
+    ui.invoke("Close tool · Close Workspace");
+    ui.invoke("Dock:open · Set up Git");
+    ui.find("Dock:github · Connect to GitHub");
+    ui.find("Dock:gitlab · Connect to GitLab");
+    ui.invoke("Dock:init · Initialize Git Repository");
     ui.focus("Workspace folder");
     app.type_text(destination.to_str().unwrap());
-    ui.invoke("Collection:submit · Connect workspace");
-    ui.find_prefix("Git:toggle · Save version (");
+    ui.invoke("Dock:init · Initialize Git Repository");
+    ui.find_prefix("Dock:open · Save version (");
     ui.find("Select · GET  Alpha request");
     ui.find("Select · GET  Beta request");
 
@@ -1397,9 +1450,89 @@ fn source_control_connects_multiple_collections_to_an_empty_workspace() {
     let ui = Controls::new(&reopened);
     ui.find("Select · GET  Alpha request");
     ui.find("Select · GET  Beta request");
-    ui.find_prefix("Git:toggle · Save version (");
+    ui.find_prefix("Dock:open · Save version (");
+    ui.invoke_prefix("Workspace · ");
+    ui.invoke("Workspace:recent · Local workspace");
+    ui.find("Select · GET  Alpha request");
+    ui.invoke("Select · GET  Alpha request");
+    ui.invoke("Home · ← Home");
+    ui.find("Alpha request · Local workspace · GET");
+    let second = root.path().join("second workspace");
+    fs::create_dir(&second).unwrap();
+    ui.invoke("Dock:open · Set up Git");
+    ui.invoke("Dock:init · Initialize Git Repository");
+    ui.focus("Workspace folder");
+    reopened.type_text(second.to_str().unwrap());
+    ui.invoke("Dock:init · Initialize Git Repository");
+    ui.find_prefix("Dock:open · Save version (");
+    ui.find_prefix("second workspace · ");
+    ui.invoke("Actions for Alpha request");
+    ui.find("Open workspace");
+    ui.assert_no_control_prefix("Pin request");
+    ui.invoke_prefix("second workspace · ");
+    ui.find("Workspace · second workspace");
+    ui.invoke_prefix("Workspace · ");
+    ui.invoke("Workspace:recent · Local workspace");
+    ui.find("Workspace · Local workspace");
+    ui.find("Select · GET  Beta request");
+    ui.invoke("Workspace · Local workspace");
+    ui.invoke("Workspace:recent · connected workspace");
+    ui.find("Workspace · connected workspace");
+    ui.find("Select · GET  Alpha request");
     drop(ui);
     reopened.exit();
+}
+
+#[test]
+#[ignore = "requires Windows GPUI on a private desktop"]
+fn collection_workspace_and_git_keep_separate_folder_drafts() {
+    let root = fixture();
+    let profile = seed(
+        root.path(),
+        serde_json::json!({"requests":[{"id":uuid::Uuid::new_v4(),"name":"Orders"}]}),
+    );
+    write_yaml(
+        &profile.with_file_name("startup.yaml"),
+        &serde_json::json!({"mode":"home"}),
+    );
+    let [collection, workspace, git] =
+        ["New collection", "New workspace", "Git folder"].map(|name| {
+            let path = root.path().join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        });
+    let app = Session::open(root.path());
+    let ui = Controls::new(&app);
+    ui.invoke("Collection:create · New collection");
+    ui.focus("Collection name");
+    app.type_text("Independent");
+    ui.focus("Collection folder");
+    app.type_text(collection.to_str().unwrap());
+    ui.invoke("SelectTab · Orders");
+    ui.invoke("Workspace · Local workspace");
+    ui.invoke("Workspace:new · New workspace");
+    ui.focus("Workspace name");
+    app.type_text("Separate");
+    ui.invoke("Workspace:new-options · Advanced options");
+    ui.focus("Workspace folder");
+    app.type_text(workspace.to_str().unwrap());
+    ui.invoke("SelectTab · Orders");
+    ui.invoke("Dock:open · Set up Git");
+    ui.invoke("Dock:init · Initialize Git Repository");
+    ui.focus("Workspace folder");
+    app.type_text(git.to_str().unwrap());
+    ui.invoke("Dock:close · ×");
+    ui.invoke("Tool · Collections");
+    ui.invoke("Collection:submit · Create");
+    ui.find("Collection opened");
+    assert!(collection.join("collection.yaml").is_file());
+    ui.invoke("Tool · Workspace");
+    ui.invoke("Collection:submit · Create workspace");
+    ui.find("Workspace · Separate");
+    assert!(workspace.join("workspace.yaml").is_file());
+    assert_eq!(fs::read_dir(git).unwrap().count(), 0);
+    drop(ui);
+    app.exit();
 }
 
 #[test]
@@ -1436,8 +1569,9 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
         local_manifest["collections"],
         serde_json::json!(["Default"])
     );
-    ui.assert_no_control_prefix("Git:toggle");
-    ui.assert_no_control_prefix("Git:quick");
+    ui.assert_no_control_prefix("Dock:open · Save version");
+    ui.assert_no_control_prefix("Dock:open · Saved locally");
+    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
 
     ui.invoke("Workspace · Personal APIs");
     ui.invoke("Workspace:new · New workspace");
@@ -1449,7 +1583,7 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     app.type_text(repository.to_str().unwrap());
     ui.invoke("Collection:submit · Create workspace");
     ui.find("Workspace · Team APIs");
-    ui.find_prefix("Git:toggle · Save version (");
+    ui.find_prefix("Dock:open · Save version (");
     let git_manifest = read_yaml(&repository.join("workspace.yaml")).unwrap();
     assert_eq!(git_manifest["name"], "Team APIs");
     assert_eq!(git_manifest["collections"], serde_json::json!(["Default"]));
@@ -1461,12 +1595,13 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.invoke("Workspace · Team APIs");
     ui.invoke("Workspace:recent · Personal APIs");
     ui.find("Workspace · Personal APIs");
-    ui.assert_no_control_prefix("Git:toggle");
-    ui.assert_no_control_prefix("Git:quick");
+    ui.assert_no_control_prefix("Dock:open · Save version");
+    ui.assert_no_control_prefix("Dock:open · Saved locally");
+    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
     ui.invoke("Workspace · Personal APIs");
     ui.invoke("Workspace:recent · Team APIs");
     ui.find("Workspace · Team APIs");
-    ui.find_prefix("Git:toggle · Save version (");
+    ui.find_prefix("Dock:open · Save version (");
     ui.find("SelectTab · New Request");
 
     ui.invoke("Workspace · Team APIs");
@@ -1482,8 +1617,9 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.find("Git:reconnect · Reconnect Git");
     ui.invoke("Close tool · Close Workspace");
     ui.enabled("Workspace · Team APIs");
-    ui.assert_no_control_prefix("Git:toggle");
-    ui.assert_no_control_prefix("Git:quick");
+    ui.assert_no_control_prefix("Dock:open · Save version");
+    ui.assert_no_control_prefix("Dock:open · Saved locally");
+    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
     assert_eq!(
         read_yaml(&repository.join("workspace.yaml")).unwrap(),
         git_manifest
@@ -1494,8 +1630,9 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     let reopened = Session::open(root.path());
     let ui = Controls::new(&reopened);
     ui.find("Workspace · Team APIs");
-    ui.assert_no_control_prefix("Git:toggle");
-    ui.assert_no_control_prefix("Git:quick");
+    ui.assert_no_control_prefix("Dock:open · Save version");
+    ui.assert_no_control_prefix("Dock:open · Saved locally");
+    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
     ui.invoke("Workspace · Team APIs");
     ui.find("Workspace:recent · Personal APIs");
     ui.invoke("Workspace:settings · Workspace settings");
@@ -1505,7 +1642,7 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.invoke("Git:advanced · Advanced");
     ui.find("Git:disconnect · Disconnect Git…");
     ui.invoke("Close tool · Close Workspace");
-    ui.find_prefix("Git:toggle · Save version (");
+    ui.find_prefix("Dock:open · Save version (");
     drop(ui);
     reopened.exit();
 }

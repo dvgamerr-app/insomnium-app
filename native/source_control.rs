@@ -1,7 +1,7 @@
 use super::*;
 
 impl Client {
-    fn git_field(&self, i: usize, cx: &Context<Self>) -> Div {
+    pub(super) fn git_field(&self, i: usize, cx: &Context<Self>) -> Div {
         let field = &self.git_ui.fields[if i == 66 { 3 } else { i - 58 }];
         self.accessibility
             .field(i, field.read(cx).focus_handle(cx), "")
@@ -10,8 +10,7 @@ impl Client {
 
     fn git_conflicts(&self, cx: &Context<Self>) -> Div {
         let ui = &self.git_ui;
-        let palette =
-            theme::Palette::new(self.data.preferences.light, self.data.preferences.nocturne);
+        let palette = theme::Palette::new(&self.data.preferences);
         let count = ui
             .changes
             .iter()
@@ -131,51 +130,83 @@ impl Client {
     pub(super) fn git_footer(&self, cx: &Context<Self>) -> Div {
         let ui = &self.git_ui;
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let footer = h_flex()
             .flex_shrink()
             .min_w_0()
             .max_w(relative(0.65))
             .gap_1();
-        let Some(branch) = ui.branch.as_deref().filter(|_| !prefs.git_disconnected) else {
-            return footer.child(self.button("Workspace:settings", 0, "Set up Git", false, cx));
+        let branch = ui.branch.as_deref().filter(|_| !prefs.git_disconnected);
+        let Some(branch) = branch else {
+            return footer.child(self.button(
+                "Dock:open",
+                0,
+                if prefs.git_disconnected {
+                    "Reconnect Git"
+                } else {
+                    "Set up Git"
+                },
+                !ui.dock.is_empty(),
+                cx,
+            ));
         };
         let label = ui.sync_label();
-        let color = match label.chars().next() {
-            Some('✓') => rgb(if prefs.light { 0x13774b } else { 0x76d7a0 }),
-            Some('↓') => rgb(if prefs.light { 0x1856b6 } else { 0x85baff }),
-            Some('⚠') => rgb(if prefs.light { 0x975100 } else { 0xffbc59 }),
-            Some('↻') => palette.accent,
-            _ => palette.secondary_text,
-        };
-        let branch_label = ui.tracking.map_or_else(
-            || branch.to_owned(),
-            |(ahead, behind)| format!("{branch} · ↑{ahead} ↓{behind}"),
-        );
-        let footer = footer.child(
-            self.button("Sync Changes", 0, branch_label, ui.visible, cx)
-                .max_w(rems(22.))
-                .overflow_hidden(),
-        );
-        if ui.remote.is_some() {
-            footer
-                .child(
-                    self.button("Git:quick", 1, label, false, cx)
-                        .text_color(color),
-                )
-                .child(self.button("Git:toggle", 1, "Details", ui.visible, cx))
+        let status = if ui.busy()
+            || ui.failed
+            || ui.offline
+            || ui.checking
+            || ui.merging
+            || label.starts_with('⚠')
+        {
+            label.clone()
         } else {
-            footer.child(
-                self.button("Git:toggle", 1, label, ui.visible, cx)
-                    .text_color(color),
-            )
-        }
+            let (ahead, behind) = ui.tracking.unwrap_or_default();
+            let mut s = String::new();
+            if !ui.changes.is_empty() {
+                s.push_str(&format!("● {}  ", ui.changes.len()));
+            }
+            if ahead > 0 {
+                s.push_str(&format!("↑{ahead}  "));
+            }
+            if behind > 0 {
+                s.push_str(&format!("↓{behind}"));
+            }
+            if s.is_empty() {
+                if ui.remote.is_none() {
+                    "Local".into()
+                } else {
+                    label.clone()
+                }
+            } else {
+                s
+            }
+        };
+        let hint = format!("{branch} · {label}");
+        footer.child(
+            self.button("Dock:open", 0, branch.to_owned(), !ui.dock.is_empty(), cx)
+                .min_w_0()
+                .max_w(rems(30.))
+                .child(
+                    div()
+                        .flex_none()
+                        .ml_2()
+                        .text_color(if label.starts_with('⚠') {
+                            rgb(0xe68a32)
+                        } else {
+                            palette.secondary_text
+                        })
+                        .child(status),
+                )
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(hint.clone()).build(window, cx)
+                }),
+        )
     }
 
     pub(super) fn git_overlay(&self, cx: &Context<Self>) -> Div {
         let ui = &self.git_ui;
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let row = || h_flex().gap_2().w_full().flex_wrap();
         let key = |a, l: &'static str| self.button(a, 0, l, false, cx);
         let title = |text: String| {
@@ -190,7 +221,7 @@ impl Client {
         let conflicts = ui.changes.iter().any(|change| change.status == '!');
         let name = self.data.workspace_name();
         let heading = if ui.settings {
-            "Workspace Git".to_owned()
+            format!("Workspace Git · {name}")
         } else if branches {
             format!("Branches · {name}")
         } else {
@@ -240,8 +271,8 @@ impl Client {
             body = body.child(self.git_conflicts(cx));
         } else if ui.settings {
             body = body
-                .child(div().text_color(palette.secondary_text).child(name))
-                .child(row().child(key("Workspace:menu", "Workspaces")))
+                .child(row().child(key("Workspace:menu", "Back to Workspaces")))
+                .child(self.git_connection(cx))
                 .child(rule());
             if prefs.git_disconnected {
                 body = body
@@ -252,19 +283,11 @@ impl Client {
             } else if ui.branch.is_none() {
                 body = body
                     .child("Connect this workspace to share all its collections.")
-                    .child(
-                        row()
-                            .child(key("Workspace:connect", "Connect workspace"))
-                            .child(key("Workspace:clone", "Open from Git")),
-                    );
+                    .child(row().child(key("Workspace:connect", "Set up Git")));
             } else {
                 body = body
-                    .child(if ui.remote.is_some() {
-                        self.git_connection(cx)
-                    } else {
-                        v_flex()
-                            .gap_2()
-                            .child("Versions are saved on this device.")
+                    .when(ui.remote.is_none(), |d| {
+                        d.child("Versions are saved on this device.")
                             .child(key("Workspace:connect", "Set up team sync"))
                     })
                     .child(self.git_advanced(cx));
@@ -407,14 +430,28 @@ impl Client {
             } else {
                 "Sync now"
             };
+            let branch = ui.branch.as_deref().unwrap_or("Unknown branch");
+            let direction = if ui.remote.is_some() {
+                format!(
+                    "{branch} · This device → Team ({} ready to share) · Team → This device ({} incoming)",
+                    ui.outgoing.len(),
+                    ui.incoming.len(),
+                )
+            } else {
+                format!("{branch} · Save version history on this device")
+            };
             body = body.child(
                 row()
+                    .flex_wrap()
                     .child(
-                        div()
+                        v_flex()
+                            .min_w_0()
                             .flex_1()
+                            .gap_1()
                             .text_xs()
                             .text_color(palette.secondary_text)
-                            .child(last),
+                            .child(direction)
+                            .when(!last.is_empty(), |d| d.child(last)),
                     )
                     .when(can_save || ui.remote.is_some(), |r| {
                         r.child(key("Git:sync", label))
@@ -454,7 +491,7 @@ impl Client {
         cx: &Context<Self>,
     ) -> Div {
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let mut rows = v_flex().gap_1();
         let mut group = String::new();
         let slot = match action {
@@ -546,9 +583,10 @@ impl Client {
     }
     fn git_connection(&self, cx: &Context<Self>) -> Div {
         let ui = &self.git_ui;
-        let mut body = v_flex()
-            .gap_2()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Repository"));
+        let mut body = v_flex().gap_2().child(format!(
+            "Branch · {}",
+            ui.branch.as_deref().unwrap_or("Unavailable")
+        ));
         if let Some(repository) = ui.repository.as_deref() {
             let (label, account) = if let Some(path) = repository.strip_prefix("Local folder ") {
                 let name = std::path::Path::new(path)
@@ -571,13 +609,34 @@ impl Client {
                         })
                     })
                     .unwrap_or_else(|| "Team repository".to_owned());
-                (label, ui.account.as_deref().unwrap_or("Managed by Git"))
+                (
+                    label,
+                    if ui.account.is_some() {
+                        "Configured (hidden)"
+                    } else {
+                        "Managed by Git"
+                    },
+                )
             };
             body = body
-                .child(self.button("Git:open-repo", 0, label, false, cx))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child("Repository")
+                        .child(self.button("Git:open-repo", 0, label, false, cx)),
+                )
                 .child(format!("Account · {account}"));
         } else {
-            body = body.child("Repository details unavailable");
+            body = body
+                .child(if ui.remote.is_some() {
+                    "Repository · Details unavailable"
+                } else if ui.branch.is_some() {
+                    "Repository · Local version history"
+                } else {
+                    "Repository · No connection details"
+                })
+                .child("Account · No account shown");
         }
         body.when(ui.offline, |d| {
             d.child("Offline. Your work is saved on this device.")
@@ -587,7 +646,7 @@ impl Client {
     fn git_advanced(&self, cx: &Context<Self>) -> Div {
         let ui = &self.git_ui;
         let prefs = &self.data.preferences;
-        let palette = theme::Palette::new(prefs.light, prefs.nocturne);
+        let palette = theme::Palette::new(prefs);
         let row = || h_flex().gap_2().w_full().flex_wrap();
         let key = |a, l: &'static str| self.button(a, 0, l, false, cx);
         let expanded = matches!(
@@ -598,12 +657,16 @@ impl Client {
             "Git:advanced",
             if ui.conflict_advanced && !ui.settings {
                 if expanded {
-                    "Hide Git commands"
+                    "Back to conflicts"
                 } else {
                     "Git commands"
                 }
             } else if expanded {
-                "Hide advanced"
+                if ui.settings {
+                    "Back to workspace Git"
+                } else {
+                    "Back to sync changes"
+                }
             } else {
                 "Advanced"
             },
