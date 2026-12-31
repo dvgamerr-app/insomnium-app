@@ -37,6 +37,7 @@ impl Client {
         let all = !items.is_empty() && selected == items.len();
         let editable = self.job.is_none() && self.confirm.is_none();
         let highlight = palette.selected;
+        let mut execution_order = 0;
         self.accessibility
             .pane(v_flex(), "runner-request-list", cx)
             .flex_1()
@@ -74,7 +75,7 @@ impl Client {
                             div()
                                 .text_xs()
                                 .text_color(palette.muted)
-                                .child("Drag to reorder"),
+                                .child("Reorder with the arrows or drag"),
                         )
                     }),
             )
@@ -93,6 +94,7 @@ impl Client {
                     .enumerate()
                     .map(|(position, &(index, checked))| {
                         let r = &self.data.requests[index];
+                        execution_order += usize::from(checked);
                         let folder = if r.folder.is_empty() {
                             r.collection.clone()
                         } else {
@@ -148,6 +150,11 @@ impl Client {
                                 ))
                             })
                             .child(grip)
+                            .child(div().text_sm().text_color(palette.muted).child(if checked {
+                                execution_order.to_string()
+                            } else {
+                                "–".to_owned()
+                            }))
                             .child(
                                 div()
                                     .w(rems(3.5))

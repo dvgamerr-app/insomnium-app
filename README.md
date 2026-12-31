@@ -353,7 +353,7 @@ Postman form data preserves ordered text fields, repeated keys, disabled rows an
 
 ## Runner and sandboxed scripts
 
-Select **Runner** on the right of the tab strip to open it. Close its tab to bring back the launcher. Choose **Functional** or **Performance**, pick a collection and check the requests to include. Drag a row or use the arrows to change the execution order. Set iterations and optionally load a CSV. Review the send count before confirming. By default the Runner checks eligible HTTP and GraphQL requests once for a 2xx response.
+Open **Search commands** (Ctrl+K) and choose **Runner**. Choose **Functional** or **Performance**, pick a collection and check the requests to include. Drag a row or use the arrows to change the execution order. Set iterations and optionally load a CSV. Review the send count before confirming. By default the Runner checks eligible HTTP and GraphQL requests once for a 2xx response.
 
 ### Functional runs
 

@@ -1950,7 +1950,9 @@ fn runner_presets_confirm_only_the_selected_request_and_save_the_report() {
     );
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.invoke("Tab · Runner");
+    ui.assert_no_control_prefix("Tab · Runner");
+    ui.invoke("Search commands · Search commands (Ctrl+K)");
+    ui.invoke("Jump · Runner");
     ui.assert_tool_page("Runner");
     ui.assert_no_control_prefix("Tab · Runner");
     ui.invoke("Runner collection · All collections");
@@ -2033,7 +2035,9 @@ fn runner_presets_confirm_only_the_selected_request_and_save_the_report() {
     assert_eq!(replay_body.lines().count(), 1);
     assert!(replay_body.contains("step 2 · iteration 2"));
     ui.invoke("Close tool · Close Runner");
-    ui.enabled("Tab · Runner");
+    ui.assert_no_control_prefix("Tab · Runner");
+    ui.invoke("Search commands · Search commands (Ctrl+K)");
+    ui.enabled("Jump · Runner");
     ui.assert_no_control_prefix("Tool · Runner");
     drop(ui);
     app.exit();

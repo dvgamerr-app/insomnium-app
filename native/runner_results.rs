@@ -26,7 +26,9 @@ impl Client {
         let spec = self.run_ui.last.as_ref();
         let busy = self.ui.runner_action.is_some();
         let report = self.runner_report.as_ref();
+        let archive = self.run_ui.archive.as_ref();
         let perf = spec.is_some_and(|s| s.perf)
+            || archive.is_some_and(|run| run.perf)
             || report.is_some_and(|r| r.response.body.starts_with("Grafana k6 · "));
         let steps = self.run_ui.tracking.progress.lock().ok();
         let steps = steps.as_deref().map(Vec::as_slice).unwrap_or_default();
@@ -93,10 +95,25 @@ impl Client {
         let action = |action, index, label, active| self.button(action, index, label, active, cx);
         let line = || h_flex().flex_wrap().gap_2();
         let title = spec
-            .map_or("Runner results", |s| s.title.as_str())
+            .map(|s| s.title.as_str())
+            .or_else(|| archive.map(|run| run.title.as_str()))
+            .unwrap_or("Runner results")
             .to_owned();
+        let timestamp = spec.map(|s| s.started_label.clone()).or_else(|| {
+            archive.map(|run| {
+                if run.recorded.is_empty() {
+                    "Recorded time unavailable".into()
+                } else {
+                    format!("Recorded {}", run.recorded)
+                }
+            })
+        });
         let state = if busy {
-            "Running…"
+            if total.is_some_and(|total| completed >= total) {
+                "Finalizing results…"
+            } else {
+                "Running…"
+            }
         } else {
             report
                 .map(|r| r.response.status.as_str())
@@ -124,19 +141,35 @@ impl Client {
                             )
                             .child(div().text_sm().text_color(palette.muted).child(if perf {
                                 spec.map_or_else(
-                                    || format!("Grafana k6 · {state}"),
-                                    |s| format!("Grafana k6 · {} virtual users · {state}", s.vus),
+                                    || format!("Performance · Grafana k6 · {state}"),
+                                    |s| {
+                                        format!(
+                                            "Performance · Grafana k6 · {} virtual users · {state}",
+                                            s.vus
+                                        )
+                                    },
                                 )
                             } else if spec.is_some() {
                                 format!("Functional · {state} · Grafana k6 · 1 virtual user")
+                            } else if archive.is_some() {
+                                format!("Functional · {state}")
                             } else {
                                 state.to_owned()
-                            })),
+                            }))
+                            .when_some(timestamp, |title, time| {
+                                title.child(div().text_sm().text_color(palette.muted).child(time))
+                            }),
                     )
                     .when(busy, |row| row.child(action("Cancel", 0, "Stop", false)))
                     .when(!busy, |row| {
-                        row.child(action("Runner recent", 0, "Recent runs", false))
-                            .child(action("Report view", 3, "Edit run", false))
+                        row.when_else(
+                            archive.is_some_and(|run| run.from_recent),
+                            |row| {
+                                row.child(action("Runner recent", 1, "Back to recent runs", false))
+                            },
+                            |row| row.child(action("Runner recent", 0, "Recent runs", false)),
+                        )
+                        .child(action("Report view", 3, "Edit run", false))
                     }),
             )
             .child(
@@ -183,7 +216,7 @@ impl Client {
                         .text_color(palette.muted)
                         .child(next.map_or_else(
                             || {
-                                if perf && completed == s.total {
+                                if completed >= s.total {
                                     format!("{completed} responses received · Finalizing results…")
                                 } else {
                                     format!("{completed} of {} completed", s.total)
@@ -206,9 +239,20 @@ impl Client {
                                 .text_sm()
                                 .child(format!("Requests to send · {}", spec.total)),
                         )
+                        .when(spec.only.is_none(), |el| {
+                            el.child(div().text_sm().child(if spec.retry_edited {
+                                "Requests or settings changed. Confirm to repeat the saved run setup with the current values."
+                            } else {
+                                "Repeats the saved run setup using the current request values and settings."
+                            }))
+                        })
                         .when_some(spec.only.as_ref(), |el, retry| {
                             let rows = spec.csv.as_ref().map_or(1, |csv| csv.rows.len());
-                            el.when(spec.retry_edited, |el| {
+                            el.child(div().text_sm().child(format!(
+                                "Failed steps selected · {}",
+                                retry.failed.len()
+                            )))
+                            .when(spec.retry_edited, |el| {
                                 el.child(div().text_sm().child(
                                     "Requests or settings changed. Confirm to retry using the current values.",
                                 ))
@@ -259,16 +303,33 @@ impl Client {
         } else if !busy {
             header = header.child(
                 line()
-                    .when(spec.is_some(), |row| {
+                    .when_some(spec, |row, spec| {
                         row.child(action("Runner again", 0, "Run again", false))
-                    })
-                    .when(!perf && has_steps && failed.unwrap_or(0) > 0, |row| {
-                        row.child(action("Runner failed", 0, "Rerun failed", false))
+                            .child(
+                                div().text_sm().text_color(palette.muted).child(format!(
+                                    "{} · {} planned sends",
+                                    if spec.only.is_some() { "Last retry plan" } else { "Full run" },
+                                    spec.total
+                                )),
+                            )
                     })
                     .when(report.is_some(), |row| {
                         row.child(action("Runner export", 0, "Export report", false))
+                            .child(div().text_sm().text_color(palette.muted).child(
+                                "Exports the full report text, including every recorded result.",
+                            ))
                     }),
-            );
+            )
+            .when(!perf && has_steps && failed.unwrap_or(0) > 0, |header| {
+                header.child(
+                    line()
+                        .child(action("Runner failed", 0, "Rerun failed", false))
+                        .child(div().text_sm().text_color(palette.muted).child(format!(
+                            "{} failed steps in this run. Review prerequisite sends before confirming.",
+                            failed.unwrap_or(0)
+                        ))),
+                )
+            });
         }
         if !busy
             && self.run_confirmation().is_none()
@@ -491,7 +552,7 @@ impl Client {
                             .child(if step.passed {
                                 format!("{context} · {}", step.detail)
                             } else {
-                                context
+                                context.clone()
                             }),
                     )
                     .when(!step.passed, |row| {
@@ -535,6 +596,13 @@ impl Client {
                                         false,
                                         cx,
                                     ))
+                                    .child(div().text_sm().text_color(palette.muted).child(
+                                        if step.dependencies.is_empty() {
+                                            "1 request"
+                                        } else {
+                                            "This step and its prerequisites"
+                                        },
+                                    ))
                                     .when(
                                         self.data
                                             .requests
@@ -566,6 +634,13 @@ impl Client {
                         .p_3()
                         .border_t_1()
                         .border_color(palette.divider)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_normal()
+                                .child(format!("{} · {context}", step.name)),
+                        )
                         .child(
                             line().children(
                                 ["Request", "Response", "Test script"]

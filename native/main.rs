@@ -4812,7 +4812,7 @@ impl Client {
                 }
                 let item = self.data.history_entry(&self.data.history[index])?;
                 if item.request.kind == "Runner" {
-                    self.run_ui.open_archive();
+                    self.run_ui.open_archive(&item);
                     self.index_report(item.response.clone());
                     self.show_tool(Tool::Runner);
                     self.message = "Runner report from history".into();

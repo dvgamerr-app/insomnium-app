@@ -26,7 +26,15 @@ pub(super) struct RunUi {
     pub detail: usize,
     pub page: usize,
     pub recent: bool,
+    pub archive: Option<ArchivedRun>,
     pub error: Option<String>,
+}
+
+pub(super) struct ArchivedRun {
+    pub title: String,
+    pub recorded: String,
+    pub from_recent: bool,
+    pub perf: bool,
 }
 
 #[derive(Clone)]
@@ -46,6 +54,7 @@ pub(super) struct RunSpec {
     request_ids: Vec<String>,
     pub retry_edited: bool,
     pub started: Instant,
+    pub started_label: String,
     pub completed: Arc<AtomicUsize>,
 }
 
@@ -68,7 +77,14 @@ pub(super) fn run_plan<'a>(
 }
 
 impl RunUi {
-    pub fn open_archive(&mut self) {
+    pub fn open_archive(&mut self, entry: &model::History) {
+        self.archive = Some(ArchivedRun {
+            title: entry.request.name.clone(),
+            recorded: entry.recorded_label(),
+            from_recent: self.recent,
+            perf: entry.request.name.ends_with(" · Performance")
+                || entry.response.body.starts_with("Grafana k6 · "),
+        });
         self.last = None;
         self.replay = None;
         self.recent = false;
@@ -199,20 +215,25 @@ impl Client {
                 if let Some(retry) = &spec.only {
                     retry.check_source(source)?;
                 } else {
+                    spec.retry_edited |= spec.source != Some(source);
                     spec.source = Some(source);
-                    spec.width = plan.requests.len();
-                    spec.total = spec.width * plan.iterations;
-                    spec.names = plan
-                        .requests
-                        .iter()
-                        .map(|&i| self.data.requests[i].name.clone())
-                        .collect();
-                    spec.request_ids = plan
-                        .requests
-                        .iter()
-                        .map(|&i| self.data.requests[i].id.clone())
-                        .collect();
                 }
+            }
+            if spec.only.is_none() {
+                spec.width = plan.requests.len();
+                spec.total = spec.width * plan.iterations;
+                spec.names = plan
+                    .requests
+                    .iter()
+                    .map(|&i| self.data.requests[i].name.clone())
+                    .collect();
+                let request_ids = plan
+                    .requests
+                    .iter()
+                    .map(|&i| self.data.requests[i].id.clone())
+                    .collect::<Vec<_>>();
+                spec.retry_edited |= spec.request_ids != request_ids;
+                spec.request_ids = request_ids;
             }
             return Ok(spec);
         }
@@ -282,6 +303,7 @@ impl Client {
             request_ids,
             retry_edited: false,
             started: Instant::now(),
+            started_label: String::new(),
             completed: Default::default(),
         })
     }
@@ -297,6 +319,13 @@ impl Client {
         };
         let mut spec = spec.clone();
         spec.started = Instant::now();
+        let now = time::OffsetDateTime::now_utc();
+        spec.started_label = format!(
+            "Started {:02}:{:02}:{:02} UTC",
+            now.hour(),
+            now.minute(),
+            now.second()
+        );
         spec.completed.store(0, Ordering::Relaxed);
         self.run_ui.tracking = runner::Tracking {
             only: spec.only.clone(),
@@ -304,6 +333,7 @@ impl Client {
         };
         self.run_ui.last = Some(spec);
         self.run_ui.recent = false;
+        self.run_ui.archive = None;
         self.run_ui.replay = None;
         self.run_ui.error = None;
         self.run_ui.expanded = None;
@@ -389,7 +419,19 @@ impl Client {
                     None
                 }
             }
-            "Runner recent" => self.run_ui.recent = !self.run_ui.recent,
+            "Runner recent" => {
+                if index == 0
+                    && self.run_ui.recent
+                    && self
+                        .run_ui
+                        .archive
+                        .as_ref()
+                        .is_some_and(|run| run.from_recent)
+                {
+                    self.report_view = ReportView::Preview;
+                }
+                self.run_ui.recent = !self.run_ui.recent;
+            }
             "Runner all" | "Runner toggle" | "Runner up" | "Runner down" => {
                 let mut items = self.runner_items(&raw);
                 if action == "Runner all" {
@@ -521,8 +563,8 @@ impl Client {
                             .map(|&i| {
                                 let request = &requests[i];
                                 let method = match request.method.trim() {
-                                    method @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH"
-                                    | "DELETE" | "OPTIONS") => method,
+                                    method @ ("GET" | "QUERY" | "HEAD" | "POST" | "PUT"
+                                    | "PATCH" | "DELETE" | "OPTIONS") => method,
                                     _ => "Custom method",
                                 };
                                 format!("{method} · {}", request.name)
@@ -556,6 +598,13 @@ impl Client {
                 if immediate {
                     return self.start(action, cx);
                 }
+                self.run_ui.replay = match self.run_spec(action, cx) {
+                    Ok(spec) => Some(spec),
+                    Err(error) => {
+                        self.run_ui.replay = None;
+                        return Err(error);
+                    }
+                };
                 return self.act(action, 0, window, cx);
             }
             "Runner export" | "Runner template" | "Runner script" => {

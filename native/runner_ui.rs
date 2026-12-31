@@ -58,6 +58,14 @@ impl Client {
                             cx,
                         ))
                         .child(hint(h.recorded_label()))
+                        .child(hint(
+                            if h.request.name.ends_with(" · Performance") {
+                                "Performance"
+                            } else {
+                                "Functional"
+                            }
+                            .into(),
+                        ))
                         .child(div().flex_1())
                         .child(div().text_sm().child(h.response.status.clone()))
                         .child(hint(format!("{} ms", h.response.elapsed_ms))),
@@ -208,6 +216,13 @@ impl Client {
             .overflow_y_scroll()
             .p_4()
             .gap_3()
+            .child(hint(format!(
+                "{} · Runs in the order shown",
+                count(
+                    items.iter().filter(|(_, checked)| *checked).count(),
+                    "selected request"
+                ),
+            )))
             .when(!perf, |d| {
                 d.child(stepper("Iterations", "Runner rounds", rounds))
             })
@@ -392,7 +407,21 @@ impl Client {
                 factors.push(count(vus, "user"));
             }
             factors.push(count(rounds, if perf { "run" } else { "iteration" }));
+            let first_collection = &self.data.requests[plan.requests[0]].collection;
+            let scope = if plan
+                .requests
+                .iter()
+                .all(|&index| self.data.requests[index].collection == *first_collection)
+            {
+                first_collection.as_str()
+            } else {
+                "Multiple collections"
+            };
             footer = footer
+                .child(hint(format!(
+                    "{} · {scope}",
+                    if perf { "Performance" } else { "Functional" }
+                )))
                 .child(
                     line().child(hint(factors.join(" × ")).flex_1()).child(
                         div()
@@ -409,6 +438,16 @@ impl Client {
                         ""
                     }
                 )));
+            if let Some(file) = csv {
+                footer = footer.child(
+                    hint(format!(
+                        "CSV data · {} · {}",
+                        file.name,
+                        count(file.rows.len(), "row")
+                    ))
+                    .whitespace_normal(),
+                );
+            }
             if let Some(action) = confirmation {
                 let label = match action {
                     "Run + tests" => "Confirm Run + tests",
