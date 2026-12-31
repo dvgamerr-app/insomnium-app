@@ -105,7 +105,7 @@ fn query_hint(protocol: &str) -> &'static str {
     if protocol == "gRPC" {
         "Leave blank for server reflection, or enter .proto text, a JSON file map or a JSON policy envelope"
     } else {
-        "key=value&key=value"
+        "key=value · one per line"
     }
 }
 
@@ -168,11 +168,36 @@ fn placement(window: &Window) -> ([i32; 4], bool) {
 struct TagPicker {
     completion: Option<output_completion::Completion>,
     chosen: Option<usize>,
+    error: Option<String>,
     page: usize,
     page_search: String,
     target: usize,
     options: Vec<(String, String)>,
     session: Option<Arc<AtomicBool>>,
+}
+
+impl TagPicker {
+    fn results(&self, query: &str) -> (Vec<usize>, usize) {
+        let search = query.trim().to_lowercase();
+        let matches: Vec<_> = self
+            .options
+            .iter()
+            .enumerate()
+            .filter(|(_, (title, tag))| {
+                search.is_empty()
+                    || title.to_lowercase().contains(&search)
+                    || tag.to_lowercase().contains(&search)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let page = if search == self.page_search {
+            self.page
+                .min(matches.len().saturating_sub(1) / review::PAGE_SIZE)
+        } else {
+            0
+        };
+        (matches, page)
+    }
 }
 
 const MENU_ACTIONS: [&str; 8] = [
@@ -241,7 +266,9 @@ impl BackgroundOwner {
         let request = data.editor_request();
         let same =
             |index: usize, stored: &str| app.fields[index].read(cx).value().as_str() == stored;
-        same(1, &request.headers)
+        RowKind::Headers
+            .bulk_change(&app.fields[1].read(cx).value(), &request.headers)
+            .is_none()
             && same(3, &request.auth)
             && same(4, &data.environment)
             && same(20, &data.private_environment)
@@ -499,11 +526,12 @@ struct Client {
     follow_stream: bool,
     parked_preview: Option<String>,
     response_scroll: ScrollHandle,
-    response_editor: Option<(SharedString, Entity<InputState>)>,
+    response_editor: Option<(SharedString, Syntax, Entity<InputState>)>,
     recalled: Option<usize>,
     ws_sequence: u64,
     stream_destination: Option<String>,
     private_message: bool,
+    grpc_summary: Option<(String, String)>,
     proto_list: Option<(u64, Vec<String>, usize)>,
     proto_review: Option<(u64, String)>,
     grpc_session: grpc::Session,
@@ -631,6 +659,7 @@ impl Client {
             ws_sequence: 0,
             stream_destination: None,
             private_message: false,
+            grpc_summary: None,
             proto_list: None,
             proto_review: None,
             grpc_session: Default::default(),
@@ -751,6 +780,7 @@ impl Client {
         self.headers = false;
         self.transcript = self.data.editor_request().kind != "gRPC";
         let filter = self.fields[10].read(cx).value();
+        self.ui.filter_applied = !filter.trim().is_empty();
         self.formatted =
             (!filter.trim().is_empty()).then(|| stream::filter_transcript(&body, &filter));
         self.response = Some(
@@ -776,7 +806,10 @@ impl Client {
                 .placeholder(hint);
             if matches!(i, 33 | 56 | OUTPUTS_FIELD) {
                 input.multi_line(true).rows(3)
-            } else if matches!(i, 0 | 1 | 2 | 4 | 5 | 13 | 20 | 29 | 30 | 34 | 37 | 39 | 46) {
+            } else if matches!(
+                i,
+                0 | 1 | 2 | 4 | 5 | 13 | 18 | 20 | 26 | 29 | 30 | 34 | 37 | 39 | 46
+            ) {
                 input.multi_line(true).rows(14)
             } else {
                 input.masked(matches!(i, 3 | 16 | 21 | 22 | 24 | 41 | 45 | 50))
@@ -821,15 +854,18 @@ impl Client {
     }
 
     fn load_editor(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_network = Default::default();
         if !self.data.requests.is_empty()
             && let Err(e) = self.data.hydrate(index)
         {
             self.message = e;
             return;
         }
+        self.ui.response_expanded = false;
         self.ui.request_result = None;
         self.ui.parked_picker = None;
         self.ui.renaming = None;
+        self.tree.rename_id = None;
         self.ui.test_result = None;
         self.ui.cookie_preview = None;
         self.data.selected = index;
@@ -928,14 +964,20 @@ impl Client {
                     .map(|h| h.response.clone()),
             }
         };
+        self.ui.reply_route = self
+            .response
+            .as_ref()
+            .map(|response| request_view::ReplyRoute::new(response, r));
         self.transcript &= self
             .response
             .as_ref()
             .is_some_and(|res| res.body.trim_start().starts_with('{'));
+        let headers = RowKind::Headers.bulk_text(&r.headers);
+        let query = row_kind(2, r).map(|kind| kind.bulk_text(&r.query));
         let values: [&str; 58] = [
             &r.body,
-            &r.headers,
-            &r.query,
+            &headers,
+            query.as_deref().unwrap_or(&r.query),
             &r.auth,
             &self.data.environment,
             "",
@@ -1018,11 +1060,11 @@ impl Client {
         ];
         let hints: [&str; 58] = [
             "Request body",
-            "Header: value",
+            "Name=value · one per line",
             query_hint(&r.kind),
             "Bearer token or Basic credentials",
             "KEY=value   ·   Use {{ KEY }} in a request",
-            "Paste cURL, collection JSON or OpenAPI JSON/YAML",
+            "Paste source here…",
             "Request name",
             "Folder",
             "Method",
@@ -1072,7 +1114,7 @@ impl Client {
             "Token prefix · Bearer by default, NO_PREFIX for token only",
             "Input name",
             "Prompt value",
-            "Search tags",
+            "Search by name, source or expression",
             "Expression and arguments without braces",
             "Resource URI (optional)",
             "Origin (optional HTTP or HTTPS origin)",
@@ -1100,14 +1142,21 @@ impl Client {
                     28 => Some(4),
                     49 | 50 => Some(11),
                     27 | 31 | 32 | 40 => None,
-                    0 | 18 | 26 if i != 0 || value.len() <= 128 * 1024 => {
+                    0..=2 | 18 | 26 if value.len() <= 128 * 1024 => {
                         return Some(cx.new(|cx| {
                             code_editor::state(
                                 value.to_owned(),
                                 hints[i],
-                                i == 0
-                                    && (r.body_mode == "json"
-                                        || value.trim_start().starts_with(['{', '['])),
+                                match i {
+                                    26 => Syntax::Script,
+                                    1 | 18 => Syntax::Pairs,
+                                    2 if query.is_some() => Syntax::Pairs,
+                                    _ => Syntax::body(
+                                        i == 0
+                                            && (r.body_mode == "json"
+                                                || value.trim_start().starts_with(['{', '['])),
+                                    ),
+                                },
                                 window,
                                 cx,
                             )
@@ -1186,8 +1235,11 @@ impl Client {
             .detach();
         }
         for i in [0, 1, 2, 3, 4, 6, 7, 8, 9, 20, 26, 29, 30, OUTPUTS_FIELD] {
-            cx.subscribe(&self.fields[i], |app, _, event: &InputEvent, cx| {
+            cx.subscribe(&self.fields[i], move |app, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if matches!(i, 2 | 9 | 30) {
+                        cx.notify();
+                    }
                     app.schedule_save(cx)
                 }
             })
@@ -1243,13 +1295,15 @@ impl Client {
             let text = self.fields[i].read(cx).text();
             (text != old).then(|| text.to_string())
         };
-        if let Some(text) = changed(1, &r.headers) {
+        if let Some(text) =
+            RowKind::Headers.bulk_change(&self.fields[1].read(cx).value(), &r.headers)
+        {
             r.capture_rows(RowKind::Headers, text);
         }
         if let Some(text) = changed(0, &r.body) {
             r.capture_rows(RowKind::Form, text);
         }
-        if let Some(text) = changed(2, &r.query) {
+        if let Some(text) = r.query_change(&self.fields[2].read(cx).value()) {
             if row_kind(2, r).is_some() {
                 r.capture_rows(RowKind::Query, text);
             } else {
@@ -1794,6 +1848,7 @@ impl Client {
                     if active {
                         app.response_source = ResponseSource::Current;
                         app.response = Some(failure.into());
+                        app.ui.reply_route = app.response.as_ref().map(|res| request_view::ReplyRoute::new(res,app.data.editor_request()));
                         app.transcript = false;
                         app.headers = false;
                         app.formatted = None;
@@ -1883,6 +1938,7 @@ impl Client {
                         app.response_source = ResponseSource::Current;
                         app.transcript = streaming && !interactive;
                         app.response = Some(response.into());
+                        if !run && !inspect { app.ui.reply_route = app.response.as_ref().map(|res| request_view::ReplyRoute::new(res,app.data.editor_request())); }
                         app.response_scroll.set_offset(point(px(0.), px(0.)));
                         app.headers = false;
                         app.message = if too_large {
@@ -2395,6 +2451,7 @@ impl Client {
             self.picker = Some(TagPicker {
                 completion: None,
                 chosen: None,
+                error: None,
                 page: 0,
                 page_search: String::new(),
                 target: index,
@@ -2421,7 +2478,7 @@ impl Client {
             "Tag page" => {
                 let picker = self.picker.as_mut().unwrap();
                 picker.page = index;
-                picker.page_search = self.fields[51].read(cx).value().to_lowercase();
+                picker.page_search = self.fields[51].read(cx).value().trim().to_lowercase();
                 return Ok(());
             }
             "Choose tag" => {
@@ -2632,8 +2689,16 @@ impl Client {
             cx.notify();
             return;
         }
-        if let Err(error) = self.navigate(action, index, window, cx) {
-            if self.git_ui.visible {
+        let result = self.navigate(action, index, window, cx);
+        if let Some(picker) = self.picker.as_mut() {
+            picker.error = result
+                .as_ref()
+                .err()
+                .filter(|_| matches!(action, "Choose tag" | "Insert expression"))
+                .cloned();
+        }
+        if let Err(error) = result {
+            if self.git_ui.visible || !self.git_ui.dock.is_empty() {
                 self.git_ui.output = error.clone();
             }
             self.message = error;
@@ -3001,11 +3066,16 @@ impl Client {
                     format!("Message {sequence} queued. See the transcript for delivery status.");
                 return Ok(());
             }
-            if matches!(action, "Format" | "Copy")
+            if (matches!(action, "Format" | "Copy") || action == "Preview" && index == 1)
                 && matches!(self.response_source, ResponseSource::Live)
                 && !owner.is_current(self, cx)
             {
                 return Err("The live connection settings changed. Return to the original request or reconnect.".into());
+            }
+            if action == "Preview" && index == 1 && self.data.editor_request().id == owner.id {
+                self.fields[10].update(cx, |field, cx| field.set_value("", window, cx));
+                self.show_body();
+                return Ok(());
             }
             if action == "Format" && self.data.editor_request().id == owner.id {
                 return self.format_output(cx);
@@ -3377,6 +3447,22 @@ impl Client {
                 );
                 self.test_pending = None;
                 self.imported_tests = Some((source, tests))
+            }
+            "Insert example" => {
+                let example = script_guide::example(index).ok_or("Unknown script example")?;
+                let len = self.fields[26].read(cx).text().len();
+                let separator = if len == 0 { "" } else { "\n\n" };
+                if len + separator.len() + example.len() > runner::SCRIPT_LIMIT {
+                    return Err("Adding this example would exceed the 64 KiB script limit.".into());
+                }
+                self.fields[26].update(cx, |field, cx| {
+                    use gpui_component::input::RopeExt;
+                    field.set_cursor_position(field.text().offset_to_position(len), window, cx);
+                    field.insert(format!("{separator}{example}"), window, cx);
+                });
+                self.ui.drawer = None;
+                self.ui.test_result = None;
+                self.schedule_save(cx);
             }
             "Load test" | "Load hook" => {
                 let script = if action == "Load hook" {
@@ -4675,7 +4761,7 @@ impl Client {
                     .ok_or("Unknown body type")?
                     .to_string();
                 self.fields[0].update(cx, |state, cx| {
-                    state.set_highlighter(code_editor::language(r.body_mode == "json"), cx)
+                    state.set_highlighter(Syntax::body(r.body_mode == "json").language(), cx)
                 });
             }
             "Send raw query" if !confirmed => {
@@ -4930,14 +5016,20 @@ impl Client {
                 self.headers = false;
                 self.ui.drawer = None;
                 self.formatted = Some(if response.timeline.is_empty() {
-                    format!("* No events recorded · {} ms elapsed", response.elapsed_ms)
+                    format!(
+                        "* No timing events recorded · {} ms elapsed",
+                        response.elapsed_ms
+                    )
                 } else {
                     timeline::display(&response.timeline)
                 });
                 self.response_scroll.set_offset(point(px(0.), px(0.)));
             }
             "Response cookies" => {
-                let response = self.response.as_ref().ok_or("No response")?;
+                let response = self
+                    .response
+                    .as_ref()
+                    .ok_or("Send a request to inspect response cookies.")?;
                 let mut cookies = response
                     .headers
                     .lines()
@@ -4947,7 +5039,8 @@ impl Client {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if cookies.is_empty() {
-                    cookies = "No Set-Cookie headers in this response.".into();
+                    cookies =
+                        "No cookies received. This response has no Set-Cookie headers.".into();
                 }
                 self.headers = false;
                 self.formatted = Some(cookies);
@@ -4966,7 +5059,12 @@ impl Client {
                     _ => ReportView::Results,
                 };
             }
-            "Preview" => self.show_body(),
+            "Preview" => {
+                if index == 1 {
+                    self.fields[10].update(cx, |field, cx| field.set_value("", window, cx));
+                }
+                self.show_body()
+            }
             "Raw" => {
                 self.headers = false;
                 self.formatted = None
@@ -5257,6 +5355,7 @@ impl Client {
     }
     fn show_body(&mut self) {
         self.headers = false;
+        self.ui.filter_applied = false;
         self.ui.response_tab = None;
         // The transcript is app-generated UTF-8, regardless of the peer's charset.
         if self.transcript {
@@ -5293,6 +5392,7 @@ impl Client {
         } else {
             Some(response::format_response(response, &filter)?)
         };
+        self.ui.filter_applied = !filter.trim().is_empty();
         self.headers = false;
         Ok(())
     }
@@ -5596,35 +5696,40 @@ impl Render for Client {
         {
             let output = self.output();
             let preview = &output[..output.floor_char_boundary(128 * 1024)];
+            let syntax = match self.ui.response_tab {
+                Some("Timeline") => Syntax::Timeline,
+                Some("Test Results") => Syntax::Results,
+                Some("Header text") => Syntax::Pairs,
+                _ => Syntax::body(preview.trim_start().starts_with(['{', '['])),
+            };
             if self
                 .response_editor
                 .as_ref()
-                .is_none_or(|(text, _)| text.as_ref() != preview)
+                .is_none_or(|(text, mode, _)| *mode != syntax || text.as_ref() != preview)
             {
                 let text = SharedString::from(preview.to_owned());
-                let editor = cx.new(|cx| {
-                    code_editor::state(
-                        text.clone(),
-                        "",
-                        preview.trim_start().starts_with(['{', '[']),
-                        window,
-                        cx,
-                    )
-                    .line_number(!tests_tab && self.ui.response_tab != Some("Timeline"))
-                    .soft_wrap(self.ui.response_tab != Some("Timeline"))
-                });
-                self.response_editor = Some((text, editor));
+                let editor = cx.new(|cx| code_editor::state(text.clone(), "", syntax, window, cx));
+                self.response_editor = Some((text, syntax, editor));
             }
         } else {
             self.response_editor = None;
         }
         self.ui.update(&self.message);
-        let width = f32::from(window.viewport_size().width);
         let scale =
             ((width - 1100.) / 115.).round().clamp(0., 4.) as i8 + self.data.preferences.zoom;
         window.set_rem_size(px(16. + f32::from(scale)));
-        let narrow = width < 970.;
         let r = self.data.editor_request();
+        if request_view && r.kind == "gRPC" && self.panel == 0 {
+            if self
+                .grpc_summary
+                .as_ref()
+                .is_none_or(|(source, _)| source != &r.query)
+            {
+                self.grpc_summary = Some((r.query.clone(), grpc::editor_summary(&r.query)));
+            }
+        } else {
+            self.grpc_summary = None;
+        }
 
         self.accessibility.begin(
             self.menu_open,
@@ -5670,12 +5775,30 @@ impl Render for Client {
                 use std::hash::{DefaultHasher, Hash, Hasher};
                 let mut key = DefaultHasher::new();
                 prefs.selected_env.hash(&mut key);
+                self.previous_method(cx).is_some().hash(&mut key);
                 key.finish()
             },
         );
-        let scroll =
-            self.accessibility
-                .requests(&self.sidebar.rows, changed, enabled, !self.dialog, cx);
+        let scroll = self.accessibility.requests(
+            if matches!(tool, Some(Tool::Settings | Tool::Home)) {
+                &[]
+            } else {
+                &self.sidebar.rows
+            },
+            changed,
+            enabled,
+            !self.dialog,
+            cx,
+        );
+        if std::mem::take(&mut self.tree.reveal)
+            && let Some(i) = self
+                .sidebar
+                .rows
+                .iter()
+                .position(|row| row.action == "Select" && row.index == self.data.selected)
+        {
+            scroll.scroll_to_item(i, gpui::ScrollStrategy::Top);
+        }
         if changed
             || self.request_list.read(cx).state != state
             || scroll.0.borrow().deferred_scroll_to_item.is_some()
@@ -5709,14 +5832,15 @@ impl Render for Client {
                     self.fields[i].read(cx).focus_handle(cx),
                     &r.kind,
                 )
-                .when(matches!(i, 0 | 18 | 26), |d| d.size_full())
-                .child(if matches!(i, 0 | 18 | 26) {
-                    code_editor::view(&self.fields[i], false).into_any_element()
+                .when(matches!(i, 0..=2 | 18 | 26), |d| d.size_full())
+                .child(if matches!(i, 0..=2 | 18 | 26) {
+                    code_editor::view(&self.fields[i], false, true, editor_size, cx)
+                        .into_any_element()
                 } else if matches!(i, 8 | 9) {
                     code_editor::address(&self.fields[i], i == 8, prefs.light, window, cx)
                 } else if i == 29 {
                     Input::new(&self.fields[i]).h(px(128.)).into_any_element()
-                } else if i == 19 {
+                } else if matches!(i, 19 | 51) {
                     Input::new(&self.fields[i])
                         .prefix(controls::icon("search"))
                         .into_any_element()
@@ -5833,9 +5957,22 @@ impl Render for Client {
                         .border_color(palette.divider)
                         .hover(|d| d.border_color(palette.muted))
                         .bg(palette.editor)
-                        .when(r.kind != "HTTP", |d| d.child(key("Protocol")))
-                        .child(div().w(rems(3.95)).child(field(8)))
-                        .child(key("Method list"))
+                        .child(
+                            self.button(
+                                "Protocol",
+                                0,
+                                r.kind.clone(),
+                                matches!(
+                                    self.ui.drawer,
+                                    Some("Protocol" | "Change type" | "Custom method")
+                                ),
+                                cx,
+                            )
+                            .flex_none()
+                            .border_0()
+                            .text_xs()
+                            .text_color(palette.accent),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -5850,10 +5987,11 @@ impl Render for Client {
                     if self.job.is_some()
                         || matches!(self.confirm, Some("Read OS" | "OS info" | "Bind cookie"))
                     {
-                        div().child(key("Cancel"))
+                        div().w(rems(7.5)).child(key("Cancel").w_full())
                     } else {
                         h_flex()
-                            .child(self.button("Send", 0, "Send", true, cx))
+                            .w(rems(7.5))
+                            .child(self.button("Send", 0, "Send", true, cx).flex_1())
                             .child(key("Send options"))
                     },
                 )
@@ -5864,7 +6002,15 @@ impl Render for Client {
         } else {
             f32::from(split.clamp(30, 70)) / 100.
         };
-        let request_menu = request_view
+        let compact_body = r.kind == "HTTP"
+            && !narrow
+            && (width - sidebar_width) * fraction < f32::from(window.rem_size()) * 18.;
+        let can_format_body = r.kind != "HTTP"
+            || !matches!(
+                r.body_mode.as_str(),
+                "binary" | "multipart" | "none" | "form"
+            );
+        let request_menu = (request_view && !expanded)
             .then(|| {
                 let edge = if narrow {
                     width
@@ -5885,19 +6031,102 @@ impl Render for Client {
                     .border_color(palette.divider)
                     .shadow_lg();
                 let choices = match self.ui.drawer? {
-                    "Method list" => menu
+                    "Protocol" if r.uses_http_method() => {
+                        let selected = self.fields[8].read(cx).value();
+                        menu.top(rems(8.4))
+                            .left(px(sidebar_width) + window.rem_size() * 0.75)
+                            .w(rems(10.))
+                            .children(navigation::METHODS.iter().enumerate().map(|(i, name)| {
+                                self.button(
+                                    "Choose method",
+                                    i,
+                                    *name,
+                                    selected.as_str() == *name,
+                                    cx,
+                                )
+                                .text_color(theme::method(name, prefs.light))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .w_full()
+                                .justify_start()
+                            }))
+                            .child(div().h(px(1.)).flex_none().bg(palette.divider))
+                            .child(
+                                self.button(
+                                    "Custom method",
+                                    0,
+                                    "Custom…",
+                                    !navigation::METHODS.contains(&selected.as_str()),
+                                    cx,
+                                )
+                                .w_full()
+                                .justify_start(),
+                            )
+                            .child(
+                                self.button("Change type", 0, "Change type", false, cx)
+                                    .w_full()
+                                    .justify_between()
+                                    .child(controls::icon("chevron-right")),
+                            )
+                    }
+                    "Change type" | "Protocol" => menu
                         .top(rems(8.4))
                         .left(px(sidebar_width) + window.rem_size() * 0.75)
                         .w(rems(10.))
-                        .children(navigation::METHODS.iter().enumerate().map(|(i, name)| {
-                            self.button("Choose method", i, *name, r.method == *name, cx)
+                        .when(r.uses_http_method(), |d| {
+                            d.child(
+                                self.button("Protocol", 1, "‹ Methods", false, cx)
+                                    .w_full()
+                                    .justify_start(),
+                            )
+                        })
+                        .children(navigation::PROTOCOLS.iter().enumerate().map(|(i, name)| {
+                            self.button("Choose protocol", i, *name, r.kind == *name, cx)
                                 .w_full()
                                 .justify_start()
                         })),
+                    "Custom method" if r.uses_http_method() => {
+                        let draft = self.ui.custom_method.as_ref()?;
+                        menu.top(rems(8.4))
+                            .left(px(sidebar_width) + window.rem_size() * 0.75)
+                            .w(rems(13.))
+                            .gap_2()
+                            .child(caption("Custom method"))
+                            .child(
+                                self.accessibility
+                                    .field(8, draft.read(cx).focus_handle(cx), &r.kind)
+                                    .child(Input::new(draft)),
+                            )
+                            .when(self.message == navigation::METHOD_ERROR, |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .whitespace_normal()
+                                        .text_color(theme::method("DELETE", prefs.light))
+                                        .child(navigation::METHOD_ERROR),
+                                )
+                            })
+                            .child(
+                                line()
+                                    .justify_between()
+                                    .child(self.button("Protocol", 1, "‹ Methods", false, cx))
+                                    .child(self.button("Apply method", 0, "Apply", false, cx)),
+                            )
+                    }
                     "Mode" => menu
                         .top(rems(13.3))
                         .left(px(sidebar_width) + window.rem_size() * 0.75)
-                        .w(rems(11.))
+                        .w(rems(if compact_body { 16. } else { 11. }))
+                        .when(compact_body, |menu| {
+                            menu.child(line().child(key("Attach")).child(caption(
+                                if r.body_mode == "multipart" {
+                                    "Append file"
+                                } else {
+                                    "Replace body with file"
+                                },
+                            )))
+                            .when(can_format_body, |menu| menu.child(key("Format body")))
+                            .child(caption("Body type"))
+                        })
                         .children(navigation::MODES.iter().enumerate().map(|(i, name)| {
                             self.button("Body type", i, *name, r.body_mode == *name, cx)
                                 .w_full()
@@ -5907,8 +6136,6 @@ impl Render for Client {
                         .top(rems(8.4))
                         .right_3()
                         .w(rems(13.))
-                        .child(caption("Protocol"))
-                        .child(self.button("Protocol", 1, r.kind.clone(), false, cx))
                         .child(caption("Copy as"))
                         .child(key("cURL"))
                         .child(key("PowerShell")),
@@ -5933,7 +6160,13 @@ impl Render for Client {
                         .child(field(6))
                         .child(caption("Folder"))
                         .child(field(7))
-                        .child(caption("Move to collection"))
+                        .child(
+                            div()
+                                .border_t_1()
+                                .border_color(palette.divider)
+                                .pt_2()
+                                .child(caption("Move to collection")),
+                        )
                         .child(
                             line()
                                 .child(div().flex_1().min_w_0().child(field(27)))
@@ -5953,8 +6186,13 @@ impl Render for Client {
                             line()
                                 .flex_wrap()
                                 .child(key("Duplicate"))
-                                .child(key("Open URL"))
-                                .child(div().flex_1())
+                                .child(key("Open URL")),
+                        )
+                        .child(
+                            line()
+                                .border_t_1()
+                                .border_color(palette.divider)
+                                .pt_2()
                                 .child(key("Delete").text_color(rgb(0xe36177))),
                         ),
                     _ => return None,
@@ -5962,17 +6200,26 @@ impl Render for Client {
                 Some(self.floating_layer(cx).child(choices))
             })
             .flatten();
+        let url_preview =
+            (request_view && !expanded && r.has_query_rows()).then(|| self.url_preview(cx));
+        let params_count = url_preview.as_ref().map_or(0, |result| match result {
+            Ok((_, count)) => *count,
+            Err(_) => self.fields[2]
+                .read(cx)
+                .value()
+                .lines()
+                .filter(|p| !p.trim().is_empty())
+                .count(),
+        });
         let form = self.panel != 0 || r.kind != "HTTP" || self.picker.is_some();
         let editor = match tool {
 Some(Tool::Runner) if self.data.requests.is_empty() && self.runner_report.is_none() => v_flex().size_full().items_center().justify_center().gap_2()
     .child("Add a request before starting a run")
     .child(self.button("New", 0, "New request", false, cx)),
 Some(Tool::Runner)=>div().size_full().child(self.runner_screen(field(18),&palette,narrow,cx).w_full()),
-None if !request_view => v_flex().size_full().items_center().justify_center().gap_2()
-    .text_color(palette.muted)
-    .child("Open a request from Collections")
-    .child(h_flex().gap_2().child(self.button("New", 0, "New request", false, cx)).child(caption("Ctrl+N"))),
-Some(Tool::Settings)=>self.settings_view(window,cx),
+Some(Tool::Home)=>self.home_view(cx),
+None if !request_view=>self.workspace_start_view(cx),
+Some(Tool::Settings)=>self.settings_view(window,narrow,cx),
 Some(Tool::Environment)=>self.environments_view(cx),
 Some(Tool::Sync)=>self.git_overlay(cx),
 Some(Tool::Import)=>self.import_view(cx),
@@ -5990,34 +6237,59 @@ _=>div().size_full().child(v_flex().w_full()
             .map(|pane| self.accessibility.pane(pane, "editor-pane", cx))
             .overflow_y_scroll()
             .when(request_view,|d|d.child(h_flex().group("tab-tools").min_h(rems(2.6)).when(form,|d|d.mx(rems(-0.75))).flex_none().flex_wrap().px_1().border_b_1().border_color(palette.divider)
-            .children([2,1,0,8].map(|i|self.button("Tab",i,PANELS[i],self.panel==i || i==1 && self.panel==3,cx)))
-            .child(div().flex_1()).child(reveal(key("Signing"),"tab-tools")).child(reveal(key("Pin"),"tab-tools")).child(key("Request options"))))
+            .children([2,1,0,8].map(|i|self.button("Tab",i,PANELS[i],self.panel==i || i==1 && self.panel==3,cx)
+                .when(i==2 && params_count>0, |d|d.gap_1().child(div().text_xs().bg(palette.hover).rounded_sm().px_1().child(params_count.to_string())))))
+            .child(div().flex_1()).child(reveal(key("Signing"),"tab-tools")).child(if r.pinned {self.button("Pin",0,"Pin",true,cx)} else {reveal(key("Pin"),"tab-tools")}).child(key("Request options"))))
+            .when(self.panel==2, |d|d.when_some(url_preview,|d,preview|d.child(v_flex().gap_1().flex_none()
+                .child(caption("URL preview · before variable substitution"))
+                .child(div().id("url-preview").overflow_x_scroll().whitespace_nowrap().text_sm().font_family("Consolas").child(preview.map(|(url,_)|url).unwrap_or_else(|_|"Check URL and parameters".into()))))))
             .when(!matches!(self.panel,0..=3|8),|d|d.child(div().font_weight(FontWeight::SEMIBOLD).child(PANELS[self.panel])))
             .when_some(self.picker.as_ref(),|d,picker|{
-                if let Some(completion)=picker.completion.as_ref() {return d.child(self.output_completion_view(picker,completion,cx));}
-                let search=self.fields[51].read(cx).value().to_lowercase();
-                let matches: Vec<_> = picker.options.iter().enumerate()
-                    .filter(|(_, (title,_))|search.is_empty() || title.to_lowercase().contains(&search))
-                    .collect();
+                if let Some(completion)=picker.completion.as_ref() {return d.child(caption("↑ ↓ Select · Enter or Tab to insert · Esc to close")).child(self.output_completion_view(picker,completion,cx));}
+                let (matches,page) = picker.results(&self.fields[51].read(cx).value());
                 let pages = matches.len().div_ceil(review::PAGE_SIZE);
-                let page = if search == picker.page_search {picker.page.min(pages.saturating_sub(1))} else {0};
-                d.child(caption("TEMPLATE · edit arguments before inserting"))
+                let target = match picker.target {
+                    0..=3 => PANELS[picker.target].to_owned(),
+                    9 => "URL".to_owned(),
+                    47 => {
+                        let row = self.fields[47].read(cx).value();
+                        let (name, _) = request_view::row_parts(&row, self.panel == 1);
+                        let name = if name.len() == row.len() || name.trim().is_empty() { "New row" } else { name.trim() };
+                        format!("{} · {name}", PANELS[self.panel])
+                    }
+                    _ => format!("{} · Message",r.kind),
+                };
+                d.child(v_flex().w_full().flex_none().rounded_lg().border_1().border_color(palette.divider)
+                    .bg(palette.sidebar).p_2().gap_2()
+                    .child(line().gap_2().child(controls::icon("code").text_color(palette.accent))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Insert template tag"))
+                        .child(div().flex_1().min_w_0().text_right().truncate().text_xs().text_color(palette.secondary_text).child(target)))
                     .child(field(51))
-                    .when(matches.is_empty(),|d|d.child(caption("No matching tags")))
-                    .when(pages > 1, |d|d.child(line().flex_wrap()
+                    .when(matches.is_empty(),|d|d.child(caption("No matches. Try another search or type an expression below.")))
+                    .when(!matches.is_empty(),|d|d.child(line().flex_wrap()
+                        .child(div().text_xs().text_color(palette.muted).child(format!("{} {}",matches.len(),if matches.len()==1 {"result"} else {"results"})))
+                        .child(div().flex_1())
+                        .child(caption("Enter selects first on page"))
                         .when(page > 0,|d| d.child(self.button("Tag page",page-1,"Previous tags",false,cx)))
-                        .child(div().text_xs().child(format!("{} / {pages}",page+1)))
+                        .when(pages > 1,|d|d.child(div().text_xs().child(format!("{} / {pages}",page+1))))
                         .when(page+1 < pages,|d|d.child(self.button("Tag page",page+1,"Next tags",false,cx)))))
-                    .child(v_flex().map(|pane| nested(pane, "tag-options")).items_start().max_h(px(128.)).overflow_y_scroll()
+                    .child(v_flex().map(|pane| nested(pane, "tag-options")).w_full().max_h(rems(if narrow {4.} else {12.})).overflow_y_scroll()
                         .children(matches.into_iter().skip(page * review::PAGE_SIZE).take(review::PAGE_SIZE)
-                        .map(|(i,(title,_))|self.button("Choose tag",i,title.clone(),false,cx))))
+                        .enumerate().map(|(position,i)|self.button("Choose tag",i,picker.options[i].0.clone(),picker.chosen==Some(i),cx)
+                            .when(position==0,|row|row.child(div().text_color(palette.accent).child("↵"))))))
+                    .child(line().border_t_1().border_color(palette.divider).pt_2()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Expression"))
+                        .child(div().flex_1()).child(caption("Enter to insert")))
                     .child(field(52))
-                    .child(line().flex_wrap().child(key("Insert expression")).child(key("Dismiss tags")))
+                    .when_some(picker.error.clone(),|d,error|d.child(div().text_xs().text_color(theme::method("DELETE",prefs.light)).child(error)))
+                    .child(caption("Example: user.id → {{ user.id }} · Legacy: {% request 'name' %}"))
+                    .child(line().flex_wrap().justify_end().child(key("Dismiss tags")).child(key("Insert expression"))))
             })
-            .when(self.panel==0,|d|d.child(line().group("body-tools").px_2().h(rems(2.2)).flex_none().border_b_1().border_color(palette.divider).when(r.kind=="HTTP",|d|d.child(self.button("Mode",0,r.body_mode.to_uppercase(),drawer("Mode"),cx))).child(div().flex_1()).when(row_kind(0,r).is_none(),|d|d.child(tags(0,"Insert tag"))).when(r.kind=="HTTP",|d|d.child(reveal(key("Attach"),"body-tools"))).child(key("Format body"))))
+            .when(self.panel==0,|d|d.child(line().group("body-tools").flex_wrap().px_2().min_h(rems(2.2)).flex_none().border_b_1().border_color(palette.divider).when(r.kind=="HTTP",|d|d.child(self.button("Mode",0,r.body_mode.to_uppercase(),drawer("Mode"),cx))).child(div().flex_1()).when(row_kind(0,r).is_none(),|d|d.child(tags(0,"Insert tag"))).when(r.kind=="HTTP" && !compact_body,|d|d.child(key("Attach"))).when(can_format_body && !compact_body,|d|d.child(key("Format body")))))
             .when(self.panel==2 && row_kind(self.panel,r).is_none(),|d|d.child(line().child(tags(2,"Insert tag"))))
-            .when(self.panel==10,|d|d.child(caption("SESSION ONLY · key=value per line. Signed sends disable redirects.")))
-            .when(self.panel==3,|d|d.child(self.collection_auth_view(cx)).when(self.auth_override_field().is_some(),|d|d.child(tags(3,"Insert tag"))))
+            .when(self.panel==10,|d|d.child(div().text_xs().text_color(palette.accent).child(format!("{} · Session only · key=value per line",r.name))))
+            .when(self.panel==10,|d|d.child(caption("Signing disables redirects.")))
+            .when(self.panel==3,|d|d.child(self.collection_auth_view(cx)).when(request_view&&self.auth_override_field().is_some(),|d|d.child(tags(3,"Insert tag"))))
             .when(self.panel == 3 && self.auth_ui.oauth, |d| {
                 let implicit = matches!(self.grant, "Implicit" | "Implicit (fragment)");
                 d.child(
@@ -6039,11 +6311,12 @@ _=>div().size_full().child(v_flex().w_full()
                 .when(self.grant == "Authorization code", |d| {
                     d.child(field(22)).child(field(23)).child(field(24))
                 })
-                .child(field(48)).child(self.button("Token",0,if self.auth_ui.editor.is_some(){"Get token for collection"}else{"Token"},false,cx))
+                .child(field(48)).children(self.collection_auth_save_scope(cx)).child(self.button("Token",0,if self.auth_ui.editor.is_some(){"Get token for collection"}else{"Token"},false,cx))
             })
+            .when(tool==Some(Tool::Manage)&&self.ui.manage_section==1,|d|d.child(self.auth_usage(cx)))
             .when(self.panel==0&&r.kind=="WebSocket",|d|{
                 let messages=self.data.preferences.socket_messages.get(&r.id);
-                d.child(caption("MESSAGE · Saved messages are encrypted on this device"))
+                d.child(caption("Message · Send manually after connecting. Saved messages are encrypted on this device."))
                     .child(field(33))
                     .child(line().flex_wrap().child(tags(33,"Message tags")).child(key("Store message")).when(self.recalled.is_some(),|d|d.child(key("Duplicate message")).child(key("Update message")).child(key("Remove message"))).when(messages.is_some(),|d|d.child(key("Export messages"))))
                     .when_some(messages,|d,list|d.child(line().flex_wrap().children(list.iter().enumerate().map(|(i,item)|{
@@ -6051,27 +6324,28 @@ _=>div().size_full().child(v_flex().w_full()
                     let label=name.map_or_else(||format!("#{} · {} B",i+1,item.len()), |name|format!("#{} · {name} · {} B",i+1,item.len()));
                     self.button("Recall",i,label,self.recalled==Some(i),cx)
                 }))))
-                    .when(self.channel.as_ref().is_some_and(|(owner,_)|owner.id==r.id),|d|d.child(line().flex_wrap().child(key("Text")).child(key("JSON")).child(key("Binary")).child(key("Ping")).child(key("Close WS"))))
-                    .child(caption("Initial text sent on connection · leave empty to skip"))
+                    .when(self.channel.as_ref().is_some_and(|(owner,_)|owner.id==r.id),|d|d.child(line().flex_wrap().child(caption("Send now")).child(key("Text")).child(key("JSON")).child(key("Binary")).child(key("Ping")).child(div().flex_1()).child(key("Close WS"))))
+                    .child(div().border_t_1().border_color(palette.divider).pt_2().child(caption("Initial text · Sent automatically on connect. Leave empty to skip.")))
             })
             .when(self.panel==0&&r.kind=="gRPC",|d|{
+                let d=d.when_some(self.grpc_summary.as_ref(),|d,(_,label)|d.child(div().text_xs().text_color(palette.secondary_text).child(label.clone())));
                 if self.channel.as_ref().is_some_and(|(owner,_)|owner.id==r.id){
                     if self.grpc_eof{d.child(caption("Input closed"))}else{
-                        d.child(caption("One gRPC JSON message per commit")).child(field(56)).child(line().flex_wrap().child(tags(56,"Message tags")).child(key("Commit")).child(key("EOF")))
+                        d.child(caption("One gRPC JSON message per commit")).child(field(56)).child(line().flex_wrap().child(tags(56,"Message tags")).child(key("Commit")).child(div().flex_1()).child(key("EOF")))
                     }
                 }else{d.child(line().flex_wrap().child(key("Live gRPC")).child(key("Live + history")).child(caption("Client or bidirectional stream")))}
             })
-            .when(self.panel==11, |d|d.child(self.request_session_inputs(cx)).child(caption("Only this request · one key=value per line")))
+            .when(self.panel==11, |d|d.child(self.request_session_inputs(cx)))
 .when(self.panel == 0 && matches!(r.kind.as_str(),"GraphQL"|"gRPC"), |d| {
                 d.child(line().flex_wrap().child(key("Schema")).when(r.kind=="GraphQL",|d|d.child(key("Schema + metadata"))))
             })
             .when(self.panel==0&&r.kind=="GraphQL",|d|d.child(line().child(div().flex_1().child(field(36))).child(key("Operations")))
-                .child(key("Send raw query"))
+                .child(key("Send raw query")).child(caption("Send raw skips local GraphQL syntax and variable checks."))
                 .when_some(self.operations.as_ref().filter(|(body,_)|*body==self.fields[0].read(cx).value()),|d,(_,names)|{
                     let selected=self.fields[36].read(cx).value();
                     d.child(v_flex().map(|pane| nested(pane, "operation-picker")).max_h(px(110.)).overflow_y_scroll().items_start()
                         .children(names.iter().enumerate().map(|(i,name)|self.button("Choose operation",i,name.clone(),name==selected.as_ref(),cx))))
-                }).child(field(37)).child(line().flex_wrap().child(key("Lint query")).child(key("Apply query"))).child(field(38)).when_some(self.visible_completions(cx), |d,names|d.child(v_flex().map(|pane| nested(pane, "graphql-completions")).max_h(px(100.)).overflow_y_scroll().items_start().children(names.iter().enumerate().map(|(i,name)|self.button("Choose completion",i,name.clone(),false,cx))))).child(line().flex_wrap().child(key("Go to type")).child(key("Describe")).child(key("Complete")).child(key("Generate")).child(key("Use example"))).child(line().child(div().flex_1().child(field(39))).child(key("Load schema")).child(key("Forget schema"))))
+                }).child(field(37)).child(line().flex_wrap().child(key("Lint query")).child(key("Apply query"))).child(field(38)).when_some(self.visible_completions(cx), |d,names|d.child(v_flex().map(|pane| nested(pane, "graphql-completions")).max_h(px(100.)).overflow_y_scroll().items_start().children(names.iter().enumerate().map(|(i,name)|self.button("Choose completion",i,name.clone(),false,cx))))).child(line().border_t_1().border_color(palette.divider).pt_2().flex_wrap().child(caption("Schema tools")).child(key("Go to type")).child(key("Describe")).child(key("Complete")).child(key("Generate")).child(key("Use example"))).child(line().flex_wrap().child(div().flex_1().min_w_0().child(field(39))).child(key("Load schema")).child(key("Forget schema"))))
             .when(self.panel==8,|d|d
                 .child(v_flex().gap_1()
                     .child(line().child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Request chaining")).child(key("Clear outputs").border_0().text_xs().bg(transparent_black())))
@@ -6082,8 +6356,12 @@ _=>div().size_full().child(v_flex().w_full()
                  .child(v_flex().map(|pane| nested(pane, "hook-picker")).max_h(px(120.)).overflow_y_scroll().items_start()
                     .children(scripts.iter().enumerate().map(|(i,entry)|self.button("Load hook",i,entry.0.clone(),self.test_pending==Some(i),cx))))
             }).child(line().flex_wrap().border_t_1().border_color(palette.divider).pt_2()
-                .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("JavaScript assertions"))
-                .child(key("Run script")).child(key("Run with response"))))
+                .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Assertions"))
+                .child(self.button("Script examples",0,"Examples",drawer("Script examples"),cx).text_xs().border_0())
+                .child(self.button("Script help",0,"Help",drawer("Script help"),cx).text_xs().border_0())
+                .child(key("Run script").text_xs()).child(key("Run with response").text_xs()))
+                .child(caption("Run script uses no response. Run with response shares this request’s latest saved response in this environment. See Test Results."))
+                .when(drawer("Script help") || drawer("Script examples"), |d|d.child(self.script_guide(&palette,cx))))
             .when(self.panel == 2 && r.kind == "gRPC", |d| {
                 d.child(caption("Schema and policy · blank uses server reflection"))
                     .child(line().flex_wrap().child(key("Proto folder")).child(key("Include folder")).child(key("Clear sources")).child(key("List sources"))
@@ -6110,11 +6388,11 @@ _=>div().size_full().child(v_flex().w_full()
                             }
                         })))
                     .overflow_y_scroll()
-                    .child(field(match self.panel {
-                        11 => 13,
+                    .when(self.panel==11, |d|d.child(self.request_network_view(cx)))
+                    .when(self.panel!=11, |d|d.child(field(match self.panel {
                         8=>26,10=>34,
                         _ => self.panel,
-                    })),
+                    }))),
             ))
 )}.w(relative(if narrow || !show_result {1.}else{fraction})).flex_shrink_0();
         let output = self.output();
@@ -6180,12 +6458,37 @@ _=>div().size_full().child(v_flex().w_full()
                                                 .border_l_1()
                                                 .border_color(palette.divider)
                                                 .pl_3()
-                                                .child(format!("{} B", r.body.len())),
+                                                .child(request_view::body_size(r)),
                                         )
                                 }),
                         ),
                 )
+                .when_some(self.previous_method(cx), |d, method| {
+                    d.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .flex_none()
+                            .text_sm()
+                            .text_color(theme::method("POST", prefs.light))
+                            .child(format!("Previous response · {method} · Request changed")),
+                    )
+                })
                 .child(self.response_tabs(&palette, cx))
+                .when(
+                    self.ui.filter_applied
+                        && self.ui.response_tab.is_none()
+                        && !self.headers
+                        && self.formatted.is_some(),
+                    |d| {
+                        d.child(
+                            line()
+                                .px_2()
+                                .child(caption("Filtered view"))
+                                .child(self.button("Preview", 1, "Clear filter", false, cx)),
+                        )
+                    },
+                )
                 .when(
                     self.review_items()
                         .is_some_and(|items| items.len() > review::PAGE_SIZE),
@@ -6227,7 +6530,8 @@ _=>div().size_full().child(v_flex().w_full()
                         d.child(
                             line()
                                 .when_some(self.page_info, |d, (i, n)| {
-                                    d.when(i > 0, |d| d.child(key("PDF back")))
+                                    d.child(div().text_xs().child(format!("Page {} of {n}", i + 1)))
+                                        .when(i > 0, |d| d.child(key("PDF back")))
                                         .when(i + 1 < n, |d| d.child(key("PDF next")))
                                 })
                                 .when(
@@ -6243,17 +6547,25 @@ _=>div().size_full().child(v_flex().w_full()
                                     },
                                 )
                                 .when(live, |d| {
-                                    d.child(key(if self.follow_stream {
-                                        "Pause view"
-                                    } else {
-                                        "Follow"
-                                    }))
+                                    d.when(!self.follow_stream, |d| {
+                                        d.child(caption("Still receiving · auto-scroll paused"))
+                                    })
+                                    .child(key(
+                                        if self.follow_stream {
+                                            "Pause view"
+                                        } else {
+                                            "Follow"
+                                        },
+                                    ))
                                 }),
                         )
                     },
                 )
                 .when(drawer("Download"), |d| {
-                    d.child(
+                    d.child(caption(
+                        "Save file keeps the original bytes. Save view uses the displayed text.",
+                    ))
+                    .child(
                         line()
                             .px_2()
                             .flex_wrap()
@@ -6301,7 +6613,7 @@ _=>div().size_full().child(v_flex().w_full()
                             )
                             .font_family("Consolas")
                             .text_sm()
-                            .child(if let Some((_, editor)) = &self.response_editor {
+                            .child(if let Some((_, syntax, editor)) = &self.response_editor {
                                 if self.headers && self.ui.response_tab != Some("Header text") {
                                     self.header_list(editor, preview, &palette, cx)
                                         .into_any_element()
@@ -6309,7 +6621,13 @@ _=>div().size_full().child(v_flex().w_full()
                                     self.accessibility
                                         .response(editor.read(cx).focus_handle(cx))
                                         .capture_any_mouse_down(cx.listener(Self::pick_response))
-                                        .child(code_editor::view(editor, true))
+                                        .child(code_editor::view(
+                                            editor,
+                                            true,
+                                            syntax.numbered(),
+                                            editor_size,
+                                            cx,
+                                        ))
                                         .into_any_element()
                                 }
                             } else if self.response.is_none() {
@@ -6562,9 +6880,18 @@ _=>div().size_full().child(v_flex().w_full()
                 }
                 let action = match stroke.key.as_str() {
                     "escape" if app.git_ui.visible && app.git_ui.show_diff => "Git:close-diff",
+                    "enter"
+                        if app.ui.drawer == Some("Custom method")
+                            && app.ui.custom_method.as_ref().is_some_and(|draft| {
+                                draft.read(cx).focus_handle(cx).is_focused(window)
+                            }) =>
+                    {
+                        "Apply method"
+                    }
                     "escape" if app.tree.popup.is_some() => "Dismiss panel",
                     "escape" if app.ui.drawer.is_some() => "Dismiss panel",
                     "escape" if app.picker.is_some() => "Dismiss tags",
+                    "escape" if app.ui.response_expanded => "Expand response",
                     "escape"
                         if app.job.is_some()
                             || app.confirm.is_some()

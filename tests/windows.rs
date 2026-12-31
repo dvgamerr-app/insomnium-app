@@ -2273,6 +2273,7 @@ fn timed_out_body_drops_the_peer_and_saves_only_a_failure_summary() {
     let ui = Controls::new(&app);
     ui.invoke("Request options");
     ui.invoke("Tab · Request network");
+    ui.invoke("ReqNet:advanced · Advanced overrides");
     ui.focus("Network");
     app.type_text("timeout_ms=1500");
     app.command(1, 0);
@@ -3489,6 +3490,7 @@ fn environment_and_network_settings_keep_private_values_and_request_overrides_sc
 
     ui.invoke("Request options");
     ui.invoke("Tab · Request network");
+    ui.invoke("ReqNet:advanced · Advanced overrides");
     ui.focus("Network");
     app.type_text("redirects=off");
 

@@ -48,7 +48,7 @@ impl Client {
         {
             return;
         }
-        let Some((_, editor)) = &self.response_editor else {
+        let Some((_, _, editor)) = &self.response_editor else {
             return;
         };
         let editor = editor.clone();
@@ -61,7 +61,7 @@ impl Client {
                 view.read(cx)
                     .response_editor
                     .as_ref()
-                    .is_some_and(|(_, current)| current == &editor)
+                    .is_some_and(|(_, _, current)| current == &editor)
             }) {
                 return;
             }
@@ -277,9 +277,9 @@ impl Client {
                                 .child(menu.pick.path.clone()),
                         )
                         .child(div().text_sm().child(if replace {
-                            "This name is already in use. Replace its value?"
+                            "Replace the existing variable and its rule in Scripts for this request?"
                         } else {
-                            "Available immediately. The rule is saved in Scripts."
+                            "Use immediately in this collection. The rule is saved in this request’s Scripts."
                         }))
                         .child(
                             h_flex()

@@ -152,6 +152,7 @@ impl Client {
                 options.sort_by_key(|(title, _)| !title.ends_with(" · Output"));
                 self.picker = Some(TagPicker {
                     chosen: None,
+                    error: None,
                     page: 0,
                     page_search: String::new(),
                     target,

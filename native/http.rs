@@ -184,7 +184,11 @@ pub enum SendMode {
 }
 
 pub(crate) fn request_url(request: &Request) -> Result<Url, String> {
-    let mut url = Url::parse(request.url.trim()).map_err(|_| "Invalid request URL".to_string())?;
+    url_with_query(&request.url, &request.query)
+}
+
+pub(crate) fn url_with_query(raw: &str, query: &str) -> Result<Url, String> {
+    let mut url = Url::parse(raw.trim()).map_err(|_| "Invalid request URL".to_string())?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("Request URL must use HTTP or HTTPS".into());
     }
@@ -193,11 +197,8 @@ pub(crate) fn request_url(request: &Request) -> Result<Url, String> {
     }
     url.set_fragment(None);
 
-    let query = request
-        .query
-        .trim()
-        .strip_prefix('?')
-        .unwrap_or(request.query.trim());
+    let query = query.trim();
+    let query = query.strip_prefix('?').unwrap_or(query);
     if !query.is_empty() {
         let query = match url.query() {
             Some(existing) if !existing.is_empty() => format!("{existing}&{query}"),
@@ -1029,23 +1030,28 @@ pub(crate) fn ws_client(
     Ok((client, timeout, tunnel))
 }
 
-fn network_builder(
-    settings: &str,
+struct TransportOptions<'a> {
+    client: ClientBuilder,
+    timeout: Duration,
+    connect_timeout: Duration,
+    redirects: usize,
+    compression: bool,
+    proxy: Option<&'a str>,
+    bypass: Option<String>,
+    scoped_bypass: BTreeMap<Scope, bool>,
+    preference: IpPreference,
+    overrides: BTreeMap<String, Vec<SocketAddr>>,
+    routes: BTreeMap<Scope, Option<Scope>>,
+    identities: Choices<'a>,
+    ca: Option<&'a str>,
+    crl: Option<&'a str>,
+}
+fn parse_transport<'a>(
+    settings: &'a str,
     cancel: &AtomicBool,
-    interactive: bool,
-    collection: &str,
-    signed: bool,
-    destination: &Url,
-) -> Result<
-    (
-        ClientBuilder,
-        Duration,
-        RedirectTrace,
-        Option<ConnectTunnel>,
-        bool,
-    ),
-    String,
-> {
+    mut client: ClientBuilder,
+    defaults: bool,
+) -> Result<TransportOptions<'a>, String> {
     if settings.len() > 32 * 1024 {
         return Err("HTTP settings exceed 32 KiB".into());
     }
@@ -1061,12 +1067,13 @@ fn network_builder(
     let mut overrides = BTreeMap::new();
     let mut routes = BTreeMap::new();
     let mut identities = Choices::default();
-    let client = ClientBuilder::new();
-    let mut client = if interactive {
-        client.cookie_provider(crate::cookies::jar(collection))
-    } else {
-        client.cookie_provider(Arc::new(crate::cookies::Jar::default()))
-    };
+    let mut ca = None;
+    let mut crl = None;
+    let mut proxy_auth = None;
+    let mut proxy_user = None;
+    let mut proxy_password = None;
+    let mut tls_min = "";
+    let mut tls_max = "";
     for (index, line) in settings.lines().enumerate() {
         check_cancel(cancel)?;
         let line = line.trim_start();
@@ -1116,8 +1123,10 @@ fn network_builder(
                     _ => return Err("Expected TLS 1.2 or 1.3".into()),
                 };
                 client = if key == "tls_min" {
+                    tls_min = value;
                     client.min_tls_version(version)
                 } else {
+                    tls_max = value;
                     client.max_tls_version(version)
                 };
             }
@@ -1178,29 +1187,140 @@ fn network_builder(
                         })?,
                 };
             }
-            "ca_pem" if !value.is_empty() => {
-                let bytes = read_pem(value, "CA certificate bundle", cancel)?;
-                let certs = Certificate::from_pem_bundle(&bytes)
-                    .map_err(|_| "Invalid CA PEM certificate bundle".to_string())?;
-                if certs.is_empty() {
-                    return Err("CA PEM bundle contains no certificates".into());
-                }
-                for certificate in certs {
-                    client = client.add_root_certificate(certificate);
-                }
-            }
-            "crl_pem" if !value.is_empty() => {
-                let bytes = read_pem(value, "certificate revocation list", cancel)?;
-                let crls = reqwest::tls::CertificateRevocationList::from_pem_bundle(&bytes)
-                    .map_err(|_| "Invalid certificate revocation list PEM bundle")?;
-                if crls.is_empty() || crls.len() > 32 {
-                    return Err("Certificate revocation list bundle must contain 1–32 lists".into());
-                }
-                client = client.add_crls(crls);
-            }
+
+            "ca_pem" if !value.is_empty() => ca = Some(value),
+            "crl_pem" if !value.is_empty() => crl = Some(value),
+            "proxy_auth" if defaults => proxy_auth = Some(value),
+            "proxy_username" if defaults => proxy_user = Some(value),
+            "proxy_password" if defaults => proxy_password = Some(value),
             "timeout_ms" | "redirects" | "ca_pem" | "crl_pem" => {}
             _ => return Err(format!("Unknown HTTP setting at line {}", index + 1)),
         }
+    }
+
+    if tls_min == "1.3" && tls_max == "1.2" {
+        return Err("Minimum TLS version exceeds maximum.".into());
+    }
+    if defaults {
+        let endpoint = proxy
+            .filter(|v| {
+                !v.is_empty() && !v.eq_ignore_ascii_case("system") && !v.eq_ignore_ascii_case("off")
+            })
+            .map(proxy_url)
+            .transpose()?;
+        if proxy_auth.is_some() || proxy_user.is_some() || proxy_password.is_some() {
+            if !matches!(proxy_auth, Some("digest" | "ntlm" | "negotiate")) {
+                return Err("Choose proxy_auth=digest, ntlm or negotiate.".into());
+            }
+            if proxy_user.is_none_or(str::is_empty)
+                || proxy_password.is_none()
+                || endpoint.is_none_or(|url| {
+                    !matches!(url.scheme(), "http" | "https")
+                        || !url.username().is_empty()
+                        || url.password().is_some()
+                })
+            {
+                return Err("Set an explicit HTTP(S) proxy without embedded credentials, proxy_username and proxy_password together.".into());
+            }
+        }
+    }
+    Ok(TransportOptions {
+        client,
+        timeout,
+        connect_timeout,
+        redirects,
+        compression,
+        proxy,
+        bypass,
+        scoped_bypass,
+        preference,
+        overrides,
+        routes,
+        identities,
+        ca,
+        crl,
+    })
+}
+
+pub(crate) fn validate_exact_overrides(source: &str) -> Result<(), String> {
+    let (_, settings) = TransferPolicy::parse(source)?;
+    http_ordered::Options::validate_defaults(&settings, &AtomicBool::new(false))
+}
+
+pub(crate) fn validate_session_defaults(source: &str) -> Result<(), String> {
+    network_keys(source, "default")?;
+    let (_, settings) = TransferPolicy::parse(source)?;
+    if uses_exact_headers(&settings) {
+        return http_ordered::Options::validate_defaults(&settings, &AtomicBool::new(false));
+    }
+    parse_transport(
+        &settings,
+        &AtomicBool::new(false),
+        ClientBuilder::new(),
+        true,
+    )?;
+    Ok(())
+}
+
+fn network_builder(
+    settings: &str,
+    cancel: &AtomicBool,
+    interactive: bool,
+    collection: &str,
+    signed: bool,
+    destination: &Url,
+) -> Result<
+    (
+        ClientBuilder,
+        Duration,
+        RedirectTrace,
+        Option<ConnectTunnel>,
+        bool,
+    ),
+    String,
+> {
+    let client = ClientBuilder::new();
+    let client = if interactive {
+        client.cookie_provider(crate::cookies::jar(collection))
+    } else {
+        client.cookie_provider(Arc::new(crate::cookies::Jar::default()))
+    };
+
+    let TransportOptions {
+        mut client,
+        timeout,
+        connect_timeout,
+        redirects,
+        compression,
+        proxy,
+        bypass,
+        scoped_bypass,
+        preference,
+        overrides,
+        mut routes,
+        identities,
+        ca,
+        crl,
+    } = parse_transport(settings, cancel, client, false)?;
+    if let Some(value) = ca {
+        let bytes = read_pem(value, "CA certificate bundle", cancel)?;
+        let certs = Certificate::from_pem_bundle(&bytes)
+            .map_err(|_| "Invalid CA PEM certificate bundle".to_string())?;
+        if certs.is_empty() {
+            return Err("CA PEM bundle contains no certificates".into());
+        }
+        for certificate in certs {
+            client = client.add_root_certificate(certificate);
+        }
+    }
+    if let Some(value) = crl {
+        let bytes = read_pem(value, "certificate revocation list", cancel)?;
+        let crls = reqwest::tls::CertificateRevocationList::from_pem_bundle(&bytes)
+            .map_err(|_| "Invalid certificate revocation list PEM bundle")?;
+        if crls.is_empty() || crls.len() > 32 {
+            return Err("Certificate revocation list bundle must contain 1–32 lists".into());
+        }
+        client = client.add_crls(crls);
     }
     let identity = identities.select(destination)?;
     let route = Scope::from_url(destination).and_then(|origin| {

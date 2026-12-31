@@ -95,8 +95,8 @@ impl Timeline {
             return;
         }
         let method = match wire.method().as_str() {
-            m @ ("GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE"
-            | "CONNECT") => m,
+            m @ ("GET" | "QUERY" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+            | "TRACE" | "CONNECT") => m,
             _ => "Custom method",
         };
         let protocol = if wire.url().scheme() == "https" {

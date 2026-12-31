@@ -26,7 +26,7 @@ pub(crate) mod chain;
 const SUITE_TIMEOUT: &str = "Suite test exceeded the 20 second wall limit";
 const MAX_RUNS: usize = 1000;
 const MAX_LINT_OPERATIONS: usize = 4096;
-const SCRIPT_LIMIT: usize = 64 * 1024;
+pub(super) const SCRIPT_LIMIT: usize = 64 * 1024;
 
 pub fn import_tests(source: &str) -> Result<Vec<(String, String)>, String> {
     const MAX_IMPORT_BYTES: usize = 8 * 1024 * 1024;

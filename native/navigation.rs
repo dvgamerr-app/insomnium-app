@@ -2,10 +2,15 @@ use super::*;
 use std::collections::VecDeque;
 
 pub(super) const MODES: &[&str] = &["text", "json", "xml", "form", "multipart", "binary", "none"];
-pub(super) const METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+pub(super) const PROTOCOLS: &[&str] = &["HTTP", "GraphQL", "WebSocket", "SSE", "gRPC"];
+pub(super) const METHOD_ERROR: &str = "Enter a valid HTTP method without spaces";
+pub(super) const METHODS: &[&str] = &[
+    "GET", "QUERY", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tool {
+    Home,
     Workspace,
     Collections,
     Manage,
@@ -52,6 +57,7 @@ impl Tool {
 pub(super) struct RequestResult {
     response: Option<Arc<Response>>,
     source: ResponseSource,
+    filtered: bool,
     formatted: Option<String>,
     headers: bool,
     transcript: bool,
@@ -61,6 +67,7 @@ pub(super) struct RequestResult {
 #[derive(Default)]
 pub(super) struct Ui {
     pub(super) request_result: Option<RequestResult>,
+    pub(super) reply_route: Option<request_view::ReplyRoute>,
     pub(super) tools: Vec<tabs::OpenTool>,
     pub(super) visited: Vec<tabs::Visit>,
     pub(super) active_tool: Option<Tool>,
@@ -114,6 +121,7 @@ impl Client {
                 response: self.response.take(),
                 source: self.response_source,
                 formatted: self.formatted.take(),
+                filtered: std::mem::take(&mut self.ui.filter_applied),
                 headers: self.headers,
                 transcript: self.transcript,
                 tab: self.ui.response_tab.take(),
@@ -286,17 +294,96 @@ impl Client {
         if self.ui.drawer == Some("Search commands") && action != "Search commands" {
             self.palette_close(window);
         }
+        if action == "Expand response" {
+            self.ui.response_expanded = !self.ui.response_expanded;
+            self.ui.drawer = None;
+            if self.ui.response_expanded {
+                if let Some((_, _, editor)) = &self.response_editor {
+                    editor.read(cx).focus_handle(cx).focus(window);
+                }
+            }
+            return Ok(());
+        }
+        if action == "Find response" {
+            if let Some((_, _, editor)) = &self.response_editor {
+                let focus = editor.read(cx).focus_handle(cx);
+                focus.focus(window);
+                focus.dispatch_action(&gpui_component::input::Search, window, cx);
+            }
+            return Ok(());
+        }
+        if action == "Back to collections" && self.ui.active_tool == Some(Tool::History) {
+            self.return_to_request();
+            return Ok(());
+        }
+        if action == "Import section" && self.ui.active_tool == Some(Tool::Import) {
+            if !self.command_enabled(action, index) || self.env_review.is_some() {
+                return Err("Finish or cancel the import review first.".into());
+            }
+            if self.ui.import_section != index {
+                self.restore_request_result();
+                self.confirm = None;
+                self.ui.drawer = None;
+                self.ui.import_section = index;
+            }
+            return Ok(());
+        }
         if action == "Collection:tools" {
             return self.tree_action("Tree:menu", index, window, cx);
         }
         if action == "Collection:menu" {
             return self.tree_action("Tree:create", index, window, cx);
         }
+        if action.starts_with("Var:")
+            && self.ui.active_tool == Some(Tool::Manage)
+            && self.ui.manage_section == 2
+        {
+            return self.variable_action(action, index, window, cx);
+        }
+        if action.starts_with("Cookie:")
+            && self.ui.active_tool == Some(Tool::Manage)
+            && self.ui.manage_section == 3
+        {
+            return self.cookie_action(action, index, window, cx);
+        }
+        if action.starts_with("Manage:") {
+            self.tree.popup = None;
+            return self.manage_action(action, index, window, cx);
+        }
+        if action.starts_with("Row:") {
+            return self.row_command(action, index, window, cx);
+        }
+        if matches!(
+            action,
+            "Restore backup"
+                | "Workspace:open"
+                | "Collection:reload"
+                | "Rename collection"
+                | "Rename folder"
+                | "Move folder"
+                | "Delete folder"
+                | "Delete collection"
+                | "Workspace:clone"
+                | "Collection:open"
+                | "Collection:submit"
+                | "Clear history"
+        ) {
+            self.clear_undo();
+        }
         if !action.starts_with("Tree:") {
             self.tree.popup = None;
         }
         if action.starts_with("EnvUI:") {
             return self.environment_ui_action(action, index, window, cx);
+        }
+        if action.starts_with("ReqNet:") {
+            return self.request_network_action(action, index, window, cx);
+        }
+        if action.starts_with("StorageUI:") {
+            return self.storage_settings_action(action, index, window, cx);
+        }
+        if action.starts_with("Appearance:") {
+            return self.appearance_action(action, index, window, cx);
         }
         if action.starts_with("SettingsUI:") {
             return self.settings_action(action, index, window, cx);
@@ -430,8 +517,40 @@ impl Client {
                 }
                 match action {
                     "Search commands" => self.palette_open(window, cx),
-                    "Choose method" => {
-                        let method = *METHODS.get(index).ok_or("Unknown HTTP method")?;
+                    "Script topic" => self.ui.script_topic = index,
+                    "Custom method" => {
+                        if self.message == METHOD_ERROR {
+                            self.message.clear();
+                        }
+                        let current = self.fields[8].read(cx).value();
+                        let value = if METHODS.contains(&current.as_str()) {
+                            ""
+                        } else {
+                            current.as_str()
+                        };
+                        let draft = Self::editor(8, value, "e.g. PROPFIND", window, cx);
+                        draft.read(cx).focus_handle(cx).focus(window);
+                        self.ui.custom_method = Some(draft);
+                        self.ui.drawer = Some(action);
+                    }
+                    "Choose method" | "Apply method" => {
+                        let method = if action == "Apply method" {
+                            if self.ui.drawer != Some("Custom method") {
+                                return Err("Open Custom method first".into());
+                            }
+                            let draft = self
+                                .ui
+                                .custom_method
+                                .as_ref()
+                                .ok_or("Missing method")?
+                                .read(cx)
+                                .value();
+                            reqwest::Method::from_bytes(draft.trim().as_bytes())
+                                .map_err(|_| METHOD_ERROR)?
+                                .to_string()
+                        } else {
+                            METHODS.get(index).ok_or("Unknown HTTP method")?.to_string()
+                        };
                         model::validate_folder_depth(&self.fields[7].read(cx).value())?;
                         self.fields[8].update(cx, |field, cx| field.set_value(method, window, cx));
                         self.capture(cx);
@@ -651,6 +770,12 @@ impl Client {
         ) {
             self.ui.drawer = None;
             self.response_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if matches!(
+            action,
+            "Media" | "Sent" | "Timeline" | "Response cookies" | "Raw"
+        ) {
+            self.ui.filter_applied = false;
         }
         match action {
             "Response cookies" | "Timeline" | "Raw" | "Test Results" | "Header text" => {

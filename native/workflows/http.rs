@@ -18,10 +18,28 @@ fn edit_rows_round_trip_send_ordered_bytes_and_recall_response() {
     draft
         .change_row(RowKind::Query, "Toggle row", 1, "")
         .unwrap();
-    draft.capture_rows(RowKind::Query, "q=1&flag&empty=&q=4".into());
+    let bulk = RowKind::Query.bulk_text(&draft.query);
+    assert_eq!(bulk, "q=1\nflag\nempty=\nq=old");
+    assert!(draft.query_change(&bulk).is_none());
+    draft.capture_rows(
+        RowKind::Query,
+        draft.query_change(&bulk.replace("old", "4")).unwrap(),
+    );
     draft.extract_query().unwrap();
     let authority = url::Url::parse(&draft.url).unwrap().authority().to_owned();
-    draft.headers = format!("X-A: first\nHost: {authority}\nX-B: middle\nx-a: last");
+    let headers = RowKind::Headers;
+    let raw = "X-Token:a=b:c\r\nAccept: application/json";
+    assert_eq!(
+        headers.bulk_text(raw),
+        "X-Token=a=b:c\nAccept=application/json"
+    );
+    assert!(headers.bulk_change(&headers.bulk_text(raw), raw).is_none());
+    draft.headers = headers
+        .bulk_change(
+            &format!("X-A=first\nHost={authority}\nX-B=middle\nx-a=last\nX-Token=a=b:c"),
+            raw,
+        )
+        .unwrap();
     draft.body_mode = "json".into();
     draft.body = r#"{"label":"ไทย"}"#.into();
     let saved = serde_json::to_vec(&draft).unwrap();
@@ -45,6 +63,7 @@ fn edit_rows_round_trip_send_ordered_bytes_and_recall_response() {
         wire.head
     );
     assert_eq!(wire.body, draft.body.as_bytes());
+    assert_eq!(wire.header("x-token"), Some("a=b:c"));
     assert!(workspace.record(prepared, result, Some(String::new())));
     let recalled = &workspace
         .latest_response(&restored, "", false)

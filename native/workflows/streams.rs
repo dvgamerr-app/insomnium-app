@@ -57,7 +57,14 @@ fn websocket_flush_acknowledgments_follow_wire_order_and_retire_on_close() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/chat", listener.local_addr().unwrap());
     let peer = thread::spawn(move || {
-        let mut socket = tungstenite::accept(accept(&listener)).unwrap();
+        let mut socket = tungstenite::accept_hdr(
+            accept(&listener),
+            |request: &tungstenite::handshake::server::Request, response| {
+                assert_eq!(request.uri().query(), Some("page=1&limit=20"));
+                Ok(response)
+            },
+        )
+        .unwrap();
         assert_eq!(socket.read().unwrap(), Message::Text("first".into()));
         assert_eq!(
             socket.read().unwrap(),
@@ -73,11 +80,12 @@ fn websocket_flush_acknowledgments_follow_wire_order_and_retire_on_close() {
             Ok(()) | Err(tungstenite::Error::ConnectionClosed)
         ));
     });
-    let request = Request {
+    let mut request = Request {
         kind: "WebSocket".into(),
         url,
         ..Default::default()
     };
+    request.query = request.query_change("page=1\nlimit=20").unwrap();
     let (sender, receiver, gate) = stream::command_channel();
     for (sequence, kind, key, value) in [
         (1, "text", "data", "first"),
@@ -443,14 +451,14 @@ fn sse_cancel_drains_held_connection_and_retains_only_dispatched_events() {
     let url = format!("http://{}/held", listener.local_addr().unwrap());
     let peer = thread::spawn(move || {
         let mut socket = accept(&listener);
-        assert!(head(&mut socket).starts_with("GET /held HTTP/1.1\r\n"));
+        assert!(head(&mut socket).starts_with("GET /held?page=1&limit=20 HTTP/1.1\r\n"));
         socket.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1024\r\n\r\n\
               data: committed\n\ndata: pending\n",
         ).unwrap();
         assert_eq!(socket.read(&mut [0]).unwrap(), 0);
     });
-    let request = Request {
+    let mut request = Request {
         kind: "SSE".into(),
         method: "GET".into(),
         url,
@@ -458,6 +466,7 @@ fn sse_cancel_drains_held_connection_and_retains_only_dispatched_events() {
         body: "reconnect=on\nmax_reconnects=1\nretry_ms=50".into(),
         ..Default::default()
     };
+    request.query = request.query_change("page=1\nlimit=20").unwrap();
     let cancel = AtomicBool::new(false);
     let (_, receiver, gate) = stream::command_channel();
     let response = stream::live_with_settings(

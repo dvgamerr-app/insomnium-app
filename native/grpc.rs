@@ -90,6 +90,22 @@ const LEGACY_BASE64: GeneralPurpose = GeneralPurpose::new(
         .with_decode_allow_trailing_bits(true),
 );
 
+pub fn editor_summary(source: &str) -> String {
+    let Ok((schema, policy)) = grpc_policy::decode(source) else {
+        return "Check schema or policy in Params".into();
+    };
+    let mode = match policy.json_mode() {
+        JsonMode::ProtoJson => "ProtoJSON",
+        JsonMode::Legacy | JsonMode::LegacyReflection => "Legacy Long",
+    };
+    let origin = match schema {
+        SchemaSource::Reflection => "Server reflection".to_owned(),
+        SchemaSource::Single(_) => "Inline .proto".to_owned(),
+        SchemaSource::Files { files, .. } => format!("Proto files ({})", files.len()),
+    };
+    format!("{origin} · {mode}")
+}
+
 pub fn set_json_mode(source: &str, legacy: bool) -> Result<String, String> {
     grpc_policy::set_json_mode(source, legacy, SCHEMA_NAME)
 }

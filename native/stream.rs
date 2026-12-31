@@ -178,12 +178,19 @@ fn prepare_stream(request: &Request, cancel: &AtomicBool) -> Result<(Url, Header
     if cancelled(cancel) {
         return Err("Request cancelled".into());
     }
-    let mut url = Url::parse(request.url.trim()).map_err(|_| "Invalid stream URL".to_string())?;
+    Ok((
+        url_with_query(&request.url, &request.query)?,
+        parse_headers(request)?,
+    ))
+}
+
+pub(crate) fn url_with_query(raw: &str, query: &str) -> Result<Url, String> {
+    let mut url = Url::parse(raw.trim()).map_err(|_| "Invalid stream URL".to_string())?;
     if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
         return Err("Enter a stream URL with a host and put credentials in Auth".into());
     }
     url.set_fragment(None);
-    let query = request.query.trim();
+    let query = query.trim();
     let query = query.strip_prefix('?').unwrap_or(query);
     if !query.is_empty() {
         let query = match url.query().filter(|query| !query.is_empty()) {
@@ -193,7 +200,7 @@ fn prepare_stream(request: &Request, cancel: &AtomicBool) -> Result<(Url, Header
         url.set_query(Some(&query));
     }
 
-    Ok((url, parse_headers(request)?))
+    Ok(url)
 }
 
 pub fn filter_transcript(body: &str, filter: &str) -> String {

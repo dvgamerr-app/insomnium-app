@@ -39,7 +39,7 @@ pub(super) struct Options<'a> {
 
 impl<'a> Options<'a> {
     pub fn parse(settings: &'a str, url: &Url, cancel: &'a AtomicBool) -> Result<Self, String> {
-        Self::parse_route(settings, url, cancel, false)
+        Self::parse_route(settings, Some(url), cancel, false)
     }
 
     pub fn for_interleaved(
@@ -47,22 +47,31 @@ impl<'a> Options<'a> {
         url: &Url,
         cancel: &'a AtomicBool,
     ) -> Result<Self, String> {
-        Self::parse_route(settings, url, cancel, true).map_err(|error| {
+        Self::parse_route(settings, Some(url), cancel, true).map_err(|error| {
             format!("Interleaved duplicate headers cannot be preserved: {error}. Group duplicate headers together or configure a compatible direct HTTP/1.1 route.")
         })
     }
 
+    pub(super) fn validate_defaults(
+        settings: &'a str,
+        cancel: &'a AtomicBool,
+    ) -> Result<(), String> {
+        Self::parse_route(settings, None, cancel, false).map(|_| ())
+    }
+
     fn parse_route(
         settings: &'a str,
-        url: &Url,
+        url: Option<&Url>,
         cancel: &'a AtomicBool,
         automatic: bool,
     ) -> Result<Self, String> {
         if settings.len() > 32768
-            || !matches!(url.scheme(), "http" | "https")
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
+            || url.is_some_and(|url| {
+                !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+            })
         {
             return Err("Invalid HTTP(S) destination or oversized Network settings".into());
         }
@@ -114,7 +123,7 @@ impl<'a> Options<'a> {
                         return Err("HTTP settings allow up to 32 host overrides".into());
                     }
                     let (hostname, addresses) = resolve_setting(value)?;
-                    if url.host_str().is_some_and(|host| {
+                    if url.and_then(Url::host_str).is_some_and(|host| {
                         host.trim_end_matches('.')
                             .eq_ignore_ascii_case(hostname.trim_end_matches('.'))
                     }) {
@@ -136,7 +145,11 @@ impl<'a> Options<'a> {
                 _ => return Err("Unsupported Network setting for exact HTTP/1.1 headers".into()),
             }
         }
-        if automatic && (!direct || !no_redirect || (!http1 && url.scheme() == "https")) {
+        if automatic
+            && (!direct
+                || !no_redirect
+                || (!http1 && url.is_some_and(|url| url.scheme() == "https")))
+        {
             return Err("set proxy=off and redirects=off, and use http=1.1 for HTTPS".into());
         }
         if !automatic && (!exact || !direct || !no_redirect) {
@@ -146,7 +159,9 @@ impl<'a> Options<'a> {
             );
         }
         result.tls.validate()?;
-        result.preference.check_literal(url)?;
+        if let Some(url) = url {
+            result.preference.check_literal(url)?;
+        }
         if let Some(addresses) = &mut result.addresses {
             result.preference.order(addresses);
             if addresses.is_empty() {

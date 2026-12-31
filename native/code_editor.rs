@@ -1,49 +1,125 @@
 use super::*;
-use gpui_component::highlighter::{LanguageRegistry, SyntaxColors};
+use gpui_component::{
+    highlighter::{LanguageConfig, LanguageRegistry, SyntaxColors},
+    input::RopeExt,
+};
 
-pub(super) fn language(json: bool) -> &'static str {
-    if json {
-        return "json";
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Syntax {
+    Text,
+    Json,
+    Script,
+    Pairs,
+    Timeline,
+    Results,
+}
+
+impl Syntax {
+    pub(super) fn body(json: bool) -> Self {
+        if json { Self::Json } else { Self::Text }
     }
 
-    // GPUI's minimal grammar bundle needs an explicit plain-text configuration.
-    const PLAIN: &str = "insomnium-text";
-    static REGISTER_PLAIN: std::sync::Once = std::sync::Once::new();
-    REGISTER_PLAIN.call_once(|| {
+    pub(super) fn language(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Script => "typescript",
+            Self::Pairs => "insomnium-pairs",
+            Self::Timeline => "insomnium-timeline",
+            Self::Results => "insomnium-results",
+            Self::Text => "insomnium-text",
+        }
+    }
+
+    pub(super) fn numbered(self) -> bool {
+        !matches!(self, Self::Timeline | Self::Results)
+    }
+}
+
+fn register_languages() {
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
         let registry = LanguageRegistry::singleton();
         let mut plain = registry.language("json").expect("built-in JSON grammar");
-        plain.name = PLAIN.into();
+        plain.name = Syntax::Text.language().into();
         plain.highlights = "".into();
-        registry.register(PLAIN, &plain);
+        registry.register(Syntax::Text.language(), &plain);
+        let script = format!(r#"{}
+            (comment) @comment
+            [(string) (template_string) (regex)] @string
+            (number) @number
+            [(true) (false) (null) (undefined)] @constant
+            (property_identifier) @property
+            (call_expression function: (identifier) @function)
+            (call_expression function: (member_expression property: (property_identifier) @function))
+            (member_expression object: (identifier) @variable)
+            ["const" "let" "var" "function" "return" "if" "else" "for" "of" "in" "while"
+             "try" "catch" "throw" "new" "async" "await" "class" "import" "export" "=>"] @keyword
+        "#, tree_sitter_typescript::HIGHLIGHTS_QUERY);
+        for (syntax, language, query) in [
+            (Syntax::Script, tree_sitter_typescript::LANGUAGE_TYPESCRIPT, script.as_str()),
+            (Syntax::Pairs, tree_sitter_properties::LANGUAGE, tree_sitter_properties::HIGHLIGHTS_QUERY),
+            (Syntax::Timeline, tree_sitter_typescript::LANGUAGE_TYPESCRIPT, r#"
+                "*" @keyword
+                ">" @function
+                "<" @string
+                (number) @number
+            "#),
+            (Syntax::Results, tree_sitter_properties::LANGUAGE, "(key) @keyword"),
+        ] {
+            let name = syntax.language();
+            registry.register(name, &LanguageConfig::new(name, language.into(), vec![], query, "", ""));
+        }
     });
-    PLAIN
 }
 
 pub(super) fn state(
     value: impl Into<SharedString>,
     hint: &'static str,
-    json: bool,
+    syntax: Syntax,
     window: &mut Window,
     cx: &mut Context<InputState>,
 ) -> InputState {
+    register_languages();
     InputState::new(window, cx)
-        .code_editor(language(json))
+        .code_editor(syntax.language())
+        .line_number(syntax.numbered())
+        .soft_wrap(syntax != Syntax::Timeline)
         .rows(14)
         .placeholder(hint)
         .default_value(value)
 }
 
-pub(super) fn view(editor: &Entity<InputState>, read_only: bool) -> Input {
-    Input::new(editor)
-        .h_full()
-        .disabled(read_only)
-        .appearance(false)
-        .font_family("Consolas")
-        .text_size(rems(1.0))
-        .line_height(rems(1.4))
-        .px_3()
-        .py_2()
-        .min_w_0()
+pub(super) fn view(
+    editor: &Entity<InputState>,
+    read_only: bool,
+    numbered: bool,
+    size: u8,
+    cx: &App,
+) -> Div {
+    let font = f32::from(size);
+    // Keep the response search panel inside the editor when its gutter is visible.
+    let lines = editor.read(cx).text().lines_len();
+    let inset = if numbered && !read_only {
+        let digits = lines.max(1).ilog10() + 1;
+        -font * 0.50 * (5 - digits.clamp(2, 4)) as f32
+    } else {
+        0.
+    };
+    div().size_full().overflow_hidden().child(
+        div().h_full().ml(px(inset)).child(
+            Input::new(editor)
+                .h_full()
+                .disabled(read_only)
+                .appearance(false)
+                .font_family("Consolas")
+                .text_size(px(font))
+                .line_height(px((font * 1.45).round()))
+                .pl(px(if numbered { 0. } else { 10. }))
+                .pr_2()
+                .py_2()
+                .min_w_0(),
+        ),
+    )
 }
 
 pub(super) fn address(
@@ -137,6 +213,12 @@ pub(super) fn apply_theme(cx: &mut App) {
     };
     let colors: SyntaxColors = serde_json::from_value(serde_json::json!({
         "property": { "color": key },
+        "keyword": { "color": key },
+        "operator": { "color": key },
+        "function": { "color": if theme.is_dark() { "#77caff" } else { "#005dad" } },
+        "variable": { "color": literal },
+        "type": { "color": literal },
+        "comment": { "color": if theme.is_dark() { "#a0b2c7" } else { "#4b6174" } },
         "string": { "color": string },
         "string.escape": { "color": string },
         "number": { "color": literal },

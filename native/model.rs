@@ -97,6 +97,18 @@ impl Default for Request {
 }
 
 impl Request {
+    pub fn uses_http_method(&self) -> bool {
+        matches!(self.kind.as_str(), "HTTP" | "GraphQL" | "SSE")
+    }
+
+    pub fn request_badge(&self) -> &str {
+        match self.kind.as_str() {
+            "HTTP" => &self.method,
+            "WebSocket" => "WS",
+            other => other,
+        }
+    }
+
     pub fn has_tests(&self) -> bool {
         if self.lazy {
             self.indexed_tests

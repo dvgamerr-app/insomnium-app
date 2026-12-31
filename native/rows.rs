@@ -9,6 +9,65 @@ pub enum RowKind {
     Form,
 }
 
+impl RowKind {
+    pub fn bulk_text(self, raw: &str) -> String {
+        match self {
+            Self::Headers => header_lines(raw, true),
+            Self::Query => {
+                let mut rest = raw;
+                let mut text = String::with_capacity(raw.len());
+                while let Ok(Some(i)) = query_delimiter(rest, &['&']) {
+                    text.push_str(&rest[..i]);
+                    text.push('\n');
+                    rest = &rest[i + 1..];
+                }
+                text.push_str(rest);
+                text
+            }
+            Self::Form => raw.to_owned(),
+        }
+    }
+
+    pub fn bulk_change(self, text: &str, raw: &str) -> Option<String> {
+        if text == raw || text == self.bulk_text(raw) {
+            return None;
+        }
+        let updated = self.bulk_value(text);
+        (updated != raw).then_some(updated)
+    }
+
+    fn bulk_value(self, text: &str) -> String {
+        match self {
+            Self::Headers => header_lines(text, false),
+            Self::Query => text
+                .trim_end_matches(['\r', '\n'])
+                .replace("\r\n", "\n")
+                .replace('\n', "&"),
+            Self::Form => text.to_owned(),
+        }
+    }
+}
+
+// The bulk editor accepts copied HTTP header lines as well as name=value.
+fn header_lines(source: &str, editing: bool) -> String {
+    let mut result = String::with_capacity(source.len());
+    for (i, line) in source.lines().enumerate() {
+        if i > 0 {
+            result.push('\n');
+        }
+        if let Some((key, value)) = line.split_once(if editing { ':' } else { '=' })
+            && (editing || !key.contains(':'))
+        {
+            result.push_str(key.trim());
+            result.push_str(if editing { "=" } else { ": " });
+            result.push_str(value.trim_start());
+        } else {
+            result.push_str(line);
+        }
+    }
+    result
+}
+
 pub(crate) fn query_delimiter(raw: &str, delimiters: &[char]) -> Result<Option<usize>, String> {
     let mut rest = raw;
     while let Some(i) = rest.find(|ch| ch == '{' || delimiters.contains(&ch)) {
@@ -68,6 +127,18 @@ pub(crate) fn editor_query(mut raw: String) -> String {
 }
 
 impl Request {
+    pub fn has_query_rows(&self) -> bool {
+        matches!(self.kind.as_str(), "HTTP" | "GraphQL" | "SSE" | "WebSocket")
+    }
+
+    pub fn query_change(&self, text: &str) -> Option<String> {
+        if self.has_query_rows() {
+            RowKind::Query.bulk_change(text, &self.query)
+        } else {
+            (text != self.query).then(|| text.to_owned())
+        }
+    }
+
     pub fn validate_rows(&self) -> Result<(), String> {
         for (kind, items) in [
             (RowKind::Headers, &self.disabled_headers),

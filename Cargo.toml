@@ -43,6 +43,9 @@ tracing = {version="0.1",default-features=false,features=["std"]}
 futures-util = "0.3"
 gpui = "0.2.2"
 gpui-component = "0.5.1"
+gpui-component-assets = "0.5.1"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-properties = "0.3.0"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 url = "2"
