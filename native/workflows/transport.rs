@@ -17,6 +17,35 @@ use std::{
 };
 
 #[test]
+fn session_defaults_reject_invalid_transport_values_before_apply() {
+    for setting in [
+        "http=3",
+        "redirects=999",
+        "compression=invalid",
+        "tls_min=1.3\ntls_max=1.2",
+        "bad line",
+        "unknown=1",
+        "timeout_ms=0",
+        "proxy=ftp://example.com",
+        "proxy_auth=ntlm",
+        "retry=11",
+        "header_order=exact\nredirects=off",
+    ] {
+        assert!(
+            http::validate_session_defaults(setting).is_err(),
+            "{setting}"
+        );
+    }
+    for valid in [
+        "http=2\nredirects=50\ncompression=on\nretry=1",
+        "header_order=exact\nredirects=0\nproxy=off\nhttp=1.1",
+        "proxy=system\nno_proxy=",
+    ] {
+        http::validate_session_defaults(valid).unwrap();
+    }
+}
+
+#[test]
 fn redirects_rewrite_post_preserve_jar_scope_and_stop_before_origin_change() {
     let other = TcpListener::bind("127.0.0.1:0").unwrap();
     other.set_nonblocking(true).unwrap();

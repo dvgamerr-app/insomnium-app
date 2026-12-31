@@ -2,6 +2,97 @@ use gpui::{App, Hsla, Rgba, rgb};
 use gpui_component::{Theme, ThemeMode};
 use std::sync::Arc;
 
+use super::model::Preferences;
+
+pub(super) struct Accent {
+    pub name: &'static str,
+    bright: u32,
+    solid: u32,
+    hover: u32,
+}
+
+impl Accent {
+    pub fn swatch(&self, light: bool) -> Rgba {
+        rgb(if light { self.solid } else { self.bright })
+    }
+}
+
+pub(super) const ACCENTS: [Accent; 11] = [
+    Accent {
+        name: "Purple",
+        bright: 0xb387ff,
+        solid: 0x653ac0,
+        hover: 0x754bd1,
+    },
+    Accent {
+        name: "Blue",
+        bright: 0x75b6ff,
+        solid: 0x195acb,
+        hover: 0x2167df,
+    },
+    Accent {
+        name: "Sky",
+        bright: 0x62d2ff,
+        solid: 0x03628d,
+        hover: 0x0374a5,
+    },
+    Accent {
+        name: "Teal",
+        bright: 0x46dacc,
+        solid: 0x00665f,
+        hover: 0x007771,
+    },
+    Accent {
+        name: "Green",
+        bright: 0x68da88,
+        solid: 0x166633,
+        hover: 0x18763b,
+    },
+    Accent {
+        name: "Lime",
+        bright: 0xb2da60,
+        solid: 0x496416,
+        hover: 0x55751a,
+    },
+    Accent {
+        name: "Amber",
+        bright: 0xffca50,
+        solid: 0x865400,
+        hover: 0x996100,
+    },
+    Accent {
+        name: "Orange",
+        bright: 0xff994e,
+        solid: 0xa54208,
+        hover: 0xbc4d0c,
+    },
+    Accent {
+        name: "Red",
+        bright: 0xff8181,
+        solid: 0xb52735,
+        hover: 0xc93340,
+    },
+    Accent {
+        name: "Pink",
+        bright: 0xff91c7,
+        solid: 0xa82067,
+        hover: 0xbd2874,
+    },
+    Accent {
+        name: "Indigo",
+        bright: 0x9da6ff,
+        solid: 0x493bbf,
+        hover: 0x5b4bd6,
+    },
+];
+
+pub(super) fn accent_index(p: &Preferences) -> usize {
+    ACCENTS
+        .iter()
+        .position(|a| Some(a.name) == p.accent_color.as_deref())
+        .unwrap_or(0)
+}
+
 pub(super) struct Palette {
     pub(super) workspace: Rgba,
     pub(super) text: Rgba,
@@ -20,7 +111,8 @@ pub(super) struct Palette {
 }
 
 impl Palette {
-    pub(super) fn new(light: bool, nocturne: bool) -> Self {
+    pub(super) fn new(p: &Preferences) -> Self {
+        let (light, nocturne) = (p.light, p.nocturne);
         let color = |dark, light_color, nocturne_color| {
             rgb(if light {
                 light_color
@@ -30,7 +122,7 @@ impl Palette {
                 dark
             })
         };
-        Self {
+        let mut palette = Self {
             workspace: color(0x101116, 0xf6f5fa, 0x141021),
             text: color(0xf2f1f6, 0x211b2d, 0xf4eefc),
             sidebar: color(0x121319, 0xf0eef6, 0x191427),
@@ -45,18 +137,38 @@ impl Palette {
             selected: color(0x33294d, 0xeaddfc, 0x3f2c55),
             primary: color(0x7044d0, 0x653ac0, 0x7445c8),
             primary_hover: color(0x7d50de, 0x754bd1, 0x8452da),
+        };
+        let index = accent_index(p);
+        if index != 0 {
+            let color = &ACCENTS[index];
+            palette.accent = color.swatch(light);
+            palette.focus = palette.accent;
+            palette.primary = rgb(color.solid);
+            palette.primary_hover = rgb(color.hover);
+            let tint = if light { 0.14 } else { 0.22 };
+            let mix = |base: f32, accent: f32| base + (accent - base) * tint;
+            let base = palette.sidebar;
+            let accent = palette.accent;
+            palette.selected = Rgba {
+                r: mix(base.r, accent.r),
+                g: mix(base.g, accent.g),
+                b: mix(base.b, accent.b),
+                a: 1.,
+            };
         }
+        palette
     }
 }
 
-pub(super) fn apply(light: bool, nocturne: bool, cx: &mut App) {
+pub(super) fn apply(p: &Preferences, cx: &mut App) {
+    let light = p.light;
     let mode = if light {
         ThemeMode::Light
     } else {
         ThemeMode::Dark
     };
     Theme::change(mode, None, cx);
-    let palette = Palette::new(light, nocturne);
+    let palette = Palette::new(p);
     let theme = Theme::global_mut(cx);
     theme.background = palette.workspace.into();
     theme.foreground = palette.text.into();
@@ -94,6 +206,7 @@ pub(super) fn apply(light: bool, nocturne: bool, cx: &mut App) {
 pub(super) fn method(method: &str, light: bool) -> Hsla {
     let (dark, pale) = match method {
         "GET" => (0x7deba2, 0x17663b),
+        "QUERY" => (0x42d9d2, 0x006963),
         "POST" => (0xffd06a, 0x805400),
         "PUT" => (0x8acbff, 0x135c89),
         "PATCH" => (0xc49aff, 0x6b3ba8),

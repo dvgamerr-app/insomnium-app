@@ -251,10 +251,18 @@ pub struct Preferences {
     pub monitor: Option<String>,
     pub maximized: bool,
     pub zoom: i8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_font_size: Option<u8>,
     pub split: u8,
     pub environments: std::collections::BTreeMap<String, String>,
     pub selected_env: std::collections::BTreeMap<String, String>,
     pub scopes: std::collections::BTreeMap<String, String>,
+}
+
+impl Preferences {
+    pub fn editor_size(&self) -> u8 {
+        self.editor_font_size.unwrap_or(15).clamp(10, 32)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -737,6 +745,10 @@ impl Workspace {
             name.is_empty() || environments.contains_key(&format!("{collection}/{name}"))
         });
         self.preferences.zoom = self.preferences.zoom.clamp(-4, 6);
+        self.preferences.editor_font_size = self
+            .preferences
+            .editor_font_size
+            .map(|size| size.clamp(10, 32));
         if self.preferences.split != 0 {
             self.preferences.split = self.preferences.split.clamp(30, 70);
         }

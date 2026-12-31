@@ -406,7 +406,14 @@ struct Client {
     palette: palette::PaletteState,
     env_editor: environment_view::EnvironmentEditor,
     settings_editor: tool_views::SettingsEditor,
+    appearance: appearance::Appearance,
+    home: home::Home,
+    startup: startup::Startup,
+    request_network: request_network::RequestNetworkEditor,
+    storage_settings: storage_settings::StorageSettings,
     tree: tree_ui::TreeUi,
+    variables: collection_variables::VariableEditor,
+    cookie_editor: cookie_view::CookieEditor,
     output_completion_keys: Option<gpui::Subscription>,
     output_menu: Option<output_menu::Menu>,
     picker: Option<TagPicker>,
@@ -519,7 +526,14 @@ impl Client {
             palette: Default::default(),
             env_editor: Default::default(),
             settings_editor: Default::default(),
+            appearance: Default::default(),
+            home: Default::default(),
+            startup: Default::default(),
+            request_network: Default::default(),
+            storage_settings: Default::default(),
             tree: Default::default(),
+            variables: Default::default(),
+            cookie_editor: Default::default(),
             output_completion_keys: None,
             output_menu: None,
             picker: None,
@@ -1197,6 +1211,7 @@ impl Client {
         self.message = match self.data.save() {
             Ok(()) => {
                 self.recovering = false;
+                self.storage_settings = Default::default();
                 self.saved = fingerprint(&self.data);
                 self.discard = None;
                 "Saved locally".into()
@@ -3654,6 +3669,24 @@ impl Client {
                     self.message = "Hardware acceleration changed. Restart after saving.".into();
                 }
             }
+            "Editor font +" | "Editor font −" => {
+                let size = self.data.preferences.editor_size();
+                let next = if action == "Editor font +" {
+                    size + 1
+                } else {
+                    size - 1
+                };
+                self.data.preferences.editor_font_size = Some(next.clamp(10, 32));
+                self.schedule_save(cx);
+                window.refresh();
+            }
+            "Accent color" => {
+                let accent = theme::ACCENTS.get(index).ok_or("Unknown accent color")?;
+                self.data.preferences.accent_color = (index != 0).then(|| accent.name.to_owned());
+                self.sidebar.invalidate();
+                self.theme(window, cx);
+                self.schedule_save(cx);
+            }
             "Theme" | "Nocturne" | "Dark" | "Light" | "Zoom +" | "Zoom −" => {
                 let p = &mut self.data.preferences;
                 match action {
@@ -3665,7 +3698,8 @@ impl Client {
                     "Zoom +" => p.zoom = p.zoom.saturating_add(1).min(6),
                     _ => p.zoom = p.zoom.saturating_sub(1).max(-4),
                 }
-                self.theme(window, cx)
+                self.theme(window, cx);
+                self.schedule_save(cx);
             }
             "Open URL" => {
                 let raw = r.url.trim();
@@ -4359,6 +4393,7 @@ impl Client {
             "Repair" => {
                 cookies::snapshot(&mut self.data.preferences.saved_cookies)?;
                 self.data.repair_primary()?;
+                self.storage_settings = Default::default();
                 self.saved = fingerprint(&self.data);
                 self.recovering = false;
                 self.message = "Recovered. The original file was preserved.".into()
@@ -4475,6 +4510,7 @@ impl Client {
                 self.background = None;
                 self.send_outputs.clear();
                 self.data = recovered;
+                self.storage_settings = Default::default();
                 self.sidebar.invalidate();
                 self.pending = None;
                 self.request_scripts.clear();
@@ -5360,8 +5396,11 @@ impl Client {
             "Runner expand" | "Runner detail" | "Runner page" => {
                 self.ui.runner_action.is_some() || self.job.is_none()
             }
+            "Editor font +" => self.data.preferences.editor_size() < 32 && self.job.is_none(),
+            "Editor font −" => self.data.preferences.editor_size() > 10 && self.job.is_none(),
             "Timeline" => self.response.is_some() && self.job.is_none(),
             "Copy" if self.ui.response_tab == Some("Test Results") => self.ui.test_result.is_some(),
+            "Preview" if index == 1 => self.job.is_none() || active,
             "Format" | "Copy" => {
                 self.visible_response().is_some() && (self.job.is_none() || active)
             }
@@ -5538,6 +5577,7 @@ impl Render for Client {
                 .into_any_element()
         };
         let topbar = self.topbar(window, cx);
+        let editor_size = prefs.editor_size();
         let field = |i: usize| {
             self.accessibility
                 .field(

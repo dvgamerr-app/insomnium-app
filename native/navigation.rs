@@ -361,7 +361,7 @@ impl Client {
                 match action {
                     "Network" => 2,
                     "Shortcuts" => 6,
-                    _ => 0,
+                    _ => self.ui.settings_section.max(1),
                 },
                 window,
                 cx,
@@ -374,7 +374,7 @@ impl Client {
             return Err("Open a request first".into());
         }
         if action == "Tab" && index == 9 && self.ui.active_tool != Some(Tool::Settings) {
-            self.ui.settings_section = 0;
+            self.ui.settings_section = self.ui.settings_section.max(1);
         }
         if action == "Sync Changes" {
             return if self.ui.active_tool == Some(Tool::Sync) {
@@ -501,11 +501,18 @@ impl Client {
                     Tool::Manage
                 }
                 _ => {
-                    self.ui.settings_section = if action == "About" { 7 } else { index };
+                    self.ui.settings_section = if action == "About" { 7 } else { index.max(1) };
+                    if self.ui.settings_section == 5 || active != Some(Tool::Settings) {
+                        self.storage_settings = Default::default();
+                    }
+                    self.settings_select(window, cx);
                     Tool::Settings
                 }
             };
             self.show_tool(tool);
+            if action == "Manage section" && index == 1 {
+                self.open_auth_editor(window, cx)?;
+            }
             return Ok(());
         }
         let resume = active.is_some()

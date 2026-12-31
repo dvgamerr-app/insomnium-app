@@ -31,6 +31,16 @@ if ($LASTEXITCODE -eq 0) { .\target\debug\insomnium.exe }
 
 Git actions require Git for Windows on PATH. The portable build includes Grafana k6 **2.4.0** for both Runner modes and standalone assertions. Keep `k6.exe` beside `insomnium.exe`. No separate runtime installation is needed.
 
+### App settings
+
+Press **Ctrl+,** to open Settings. The sidebar switches between Appearance, Network, Data & Storage, Shortcuts and About. A section menu replaces the sidebar on narrow windows. The request tabs stay open. Switch to one to return to Collections. Press **Ctrl+F** in Settings to search across sections by label or technical name, edit a result in place, then press **Esc** to clear the search.
+
+**Appearance** previews themes and editor text. Adjust the request panel split here or drag the divider in a request. Use **Reset** beside a changed option to restore its default. **Data & Storage** shows the active profile path and the local backup when available. **Review backup** shows the effect before you confirm or cancel a restore.
+
+### Accent color
+
+Open **Settings → Appearance → Accent color** to choose one of 11 colors. The accent applies immediately across Light, Dark and Nocturne and is saved in your local profile. Choose Purple to restore the default. HTTP method and status colors keep their meanings.
+
 ### Hardware acceleration
 
 Open **Settings → Appearance → Hardware Acceleration**. Turn it on for GPU rendering (default) or off for CPU rendering (WARP). Wait for **Changes saved**, then close and reopen Insomnium. **Active renderer** shows the adapter actually in use. If WARP cannot initialize, the app falls back to automatic adapter selection. This setting affects UI rendering only. WARP can increase CPU usage, and Windows may still use the GPU for desktop composition.
@@ -128,7 +138,9 @@ Multipart JSON parts accept an optional `encoder` of `base64`, `quoted-printable
 
 ## Network, TLS and cookies
 
-For HTTP, GraphQL, WebSocket and SSE, open **Settings → Network** for shared settings. Unapplied form changes survive switching between tabs and sections in this workspace. Choose **Apply session defaults** to use them or **Discard changes** to reload the saved form. For overrides kept with one request during the session, open **Request options → Request network**. Enter one `key=value` setting per line. A request override replaces the matching default key. A request-level `resolve` entry replaces only the default entry for the same hostname. Both fields stay in memory for the session.
+Open **Settings → Network** for HTTP, Proxy and TLS & Certificates. The timeout fields use seconds with up to three decimal places. **Advanced defaults** uses milliseconds for `timeout_ms` and `connect_timeout_ms`. Choose **Apply session defaults** to validate and apply all pending Network edits together. Invalid settings leave the active defaults unchanged. Apply or discard pending edits before connecting Local to a Git workspace. In Proxy, removing the last bypass entry sets an explicit empty list. Reset removes the override and restores system bypass rules. Switching sections or request tabs keeps drafts. Closing Settings with pending changes offers Apply, Discard or Cancel. Network defaults and request overrides last for this session.
+
+For HTTP, GraphQL, WebSocket and SSE, **Params → Bulk edit** accepts one `key=value` per line or an `&`-separated query. **Request options → Request network** shows the effective timeout, HTTP version and redirect limit. **Inherited** uses the session default. Edit a value to make it **Custom**, or choose **Inherit** to remove that override. **Edit session defaults** opens Network. Enter one `key=value` setting per line in **Advanced overrides**. A request-level `resolve` entry replaces only the default entry for the same hostname. When exact header ordering conflicts with the merged settings, **Use HTTP/1.1 · Proxy off · Redirects off** is available if those request overrides resolve the conflict.
 
 ```text
 timeout_ms=30000
