@@ -258,11 +258,13 @@ impl Workspace {
     }
 
     pub fn duplicate_request(
-        &self,
-        source: &Request,
+        &mut self,
+        index: usize,
     ) -> Result<(Request, Option<Vec<String>>), String> {
+        let source = &self.requests[index];
         let id = uuid::Uuid::new_v4().to_string();
-        let (mut copy, drafts) = self.copy_request(source, &id, |owner| {
+        let mut bodies = BTreeMap::new();
+        let (mut copy, drafts) = self.copy_request(source, &id, &mut bodies, |owner| {
             (owner == source.id).then_some(id.as_str())
         })?;
         let names: HashSet<_> = self
@@ -279,6 +281,7 @@ impl Workspace {
             suffix += 1;
         }
         copy.name = name;
+        self.preferences.body_drafts.extend(bodies);
         Ok((copy, drafts))
     }
 
@@ -286,6 +289,7 @@ impl Workspace {
         &self,
         source: &Request,
         id: &str,
+        bodies: &mut crate::model::BodyDrafts,
         resolve: impl Fn(&str) -> Option<&'id str> + Copy,
     ) -> Result<(Request, Option<Vec<String>>), String> {
         let mut copy = source.clone();
@@ -323,6 +327,10 @@ impl Workspace {
                 || messages.iter().map(String::len).sum::<usize>() > 4 * 1024 * 1024
         }) {
             return Err("Copied WebSocket drafts exceed the workspace size limits".into());
+        }
+        if let Some(mut saved) = self.preferences.body_drafts.get(&source.id).cloned() {
+            saved.remap(resolve)?;
+            bodies.insert(copy.id.clone(), saved);
         }
         Ok((copy, drafts))
     }
@@ -442,6 +450,9 @@ impl Workspace {
                 .retain(|id| !ids.contains(id));
             self.tokens.retain(|id, _| !ids.contains(id));
             self.preferences
+                .body_drafts
+                .retain(|id, _| !ids.contains(id));
+            self.preferences
                 .socket_messages
                 .retain(|id, _| !ids.contains(id));
             self.preferences
@@ -458,10 +469,12 @@ impl Workspace {
             let resolve = |owner: &str| ids.get(owner).map(String::as_str);
             let mut copies = Vec::with_capacity(ids.len());
             let mut messages = BTreeMap::new();
+            let mut bodies = BTreeMap::new();
             let mut labels = BTreeMap::new();
             let mut copied_selection = 0;
             for (index, r) in self.requests.iter().enumerate().filter(|(_, r)| matches(r)) {
-                let (mut dest, drafts) = self.copy_request(r, &ids[r.id.as_str()], resolve)?;
+                let (mut dest, drafts) =
+                    self.copy_request(r, &ids[r.id.as_str()], &mut bodies, resolve)?;
                 if let Some(drafts) = drafts {
                     if let Some(names) = self.preferences.socket_message_names.get(&r.id) {
                         labels.insert(dest.id.clone(), names.clone());
@@ -491,6 +504,7 @@ impl Workspace {
             next = self.requests.len() + copied_selection;
             self.requests.extend(copies);
             self.preferences.socket_messages.extend(messages);
+            self.preferences.body_drafts.extend(bodies);
             self.preferences.socket_message_names.extend(labels);
         } else {
             let mut locations = HashMap::new();

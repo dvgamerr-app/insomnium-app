@@ -79,8 +79,41 @@ pub struct Request {
     pub kind: String,
 }
 
-pub(crate) type BodyDrafts =
-    std::collections::BTreeMap<String, std::collections::BTreeMap<String, BodyDraft>>;
+pub(crate) type BodyDrafts = std::collections::BTreeMap<String, ProtocolDrafts>;
+
+#[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
+pub(crate) struct ProtocolDrafts {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    alternate_query: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alternate_disabled: Vec<(usize, String)>,
+    // Keep existing encrypted profiles readable with their protocol names at the top level.
+    #[serde(flatten)]
+    bodies: std::collections::BTreeMap<String, BodyDraft>,
+}
+
+impl ProtocolDrafts {
+    pub(crate) fn remap<'a>(
+        &mut self,
+        resolve: impl Fn(&str) -> Option<&'a str> + Copy,
+    ) -> Result<(), String> {
+        let update = |text: &mut String| -> Result<(), String> {
+            *text = crate::templates::copy_response_owners(text, resolve)?;
+            Ok(())
+        };
+        update(&mut self.alternate_query)?;
+        for (_, row) in &mut self.alternate_disabled {
+            update(row)?;
+        }
+        for draft in self.bodies.values_mut() {
+            update(&mut draft.body)?;
+            for (_, row) in &mut draft.disabled {
+                update(row)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub(crate) struct BodyDraft {
@@ -121,7 +154,12 @@ impl Request {
         if self.kind == kind {
             return;
         }
-        let bodies = drafts.entry(self.id.clone()).or_default();
+        let saved = drafts.entry(self.id.clone()).or_default();
+        if (self.kind == "gRPC") != (kind == "gRPC") {
+            std::mem::swap(&mut self.query, &mut saved.alternate_query);
+            std::mem::swap(&mut self.disabled_query, &mut saved.alternate_disabled);
+        }
+        let bodies = &mut saved.bodies;
         let next = bodies.remove(kind).unwrap_or_default();
         let previous = BodyDraft {
             body: std::mem::replace(&mut self.body, next.body),

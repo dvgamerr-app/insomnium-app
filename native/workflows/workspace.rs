@@ -42,6 +42,13 @@ fn copy_move_and_delete_keep_folder_ownership_consistent() {
     workspace.requests = vec![first, second];
     workspace.selected = 1;
     let dependent_id = workspace.requests[1].id.clone();
+    workspace.requests[1].switch_protocol("HTTP", &mut workspace.preferences.body_drafts);
+    workspace.requests[1].body = format!("{{{{ response.raw('{source_id}') }}}}");
+    workspace.requests[1].switch_protocol("WebSocket", &mut workspace.preferences.body_drafts);
+    let (mut duplicate, _) = workspace.duplicate_request(1).unwrap();
+    duplicate.switch_protocol("HTTP", &mut workspace.preferences.body_drafts);
+    assert!(duplicate.body.contains(&source_id));
+    workspace.preferences.body_drafts.remove(&duplicate.id);
     workspace.preferences.tabs.push(dependent_id.clone());
     workspace
         .preferences
@@ -77,6 +84,9 @@ fn copy_move_and_delete_keep_folder_ownership_consistent() {
     assert_eq!(copied.folder, "Copy/Child");
     assert_ne!(copied.id, dependent_id);
     assert!(copied.body.contains(&copied_source));
+    let mut restored = copied.clone();
+    restored.switch_protocol("HTTP", &mut workspace.preferences.body_drafts);
+    assert!(restored.body.contains(&copied_source));
     assert_eq!(
         workspace.preferences.socket_messages[&copied.id],
         [copied.body.clone()]
@@ -111,6 +121,12 @@ fn copy_move_and_delete_keep_folder_ownership_consistent() {
     assert_eq!(workspace.requests.len(), 2);
     assert!(workspace.history[0].detached);
     assert!(!workspace.preferences.tabs.contains(&dependent_id));
+    assert!(
+        !workspace
+            .preferences
+            .body_drafts
+            .contains_key(&dependent_id)
+    );
     assert!(
         !workspace
             .preferences

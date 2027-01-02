@@ -4640,8 +4640,7 @@ impl Client {
             }
             "New" | "Duplicate" => {
                 let next = if action == "Duplicate" {
-                    let (copy, drafts) =
-                        self.data.duplicate_request(&self.data.requests[selected])?;
+                    let (copy, drafts) = self.data.duplicate_request(selected)?;
                     if let Some(messages) = drafts {
                         let labels = &mut self.data.preferences.socket_message_names;
                         if let Some(names) = labels.get(&self.data.requests[selected].id).cloned() {

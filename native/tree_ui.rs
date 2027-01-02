@@ -48,6 +48,7 @@ impl Client {
         self.grpc_session.retire(&id);
         let token = self.data.tokens.remove(&id);
         let messages = self.data.preferences.socket_messages.remove(&id);
+        let bodies = self.data.preferences.body_drafts.remove(&id);
         let labels = self.data.preferences.socket_message_names.remove(&id);
         let scripts = self.request_scripts.remove(&id);
         let signing = self.signing.remove(&id);
@@ -102,6 +103,9 @@ impl Client {
                 }
                 if let Some(v) = messages {
                     app.data.preferences.socket_messages.insert(id.clone(), v);
+                }
+                if let Some(v) = bodies {
+                    app.data.preferences.body_drafts.insert(id.clone(), v);
                 }
                 if let Some(v) = labels {
                     app.data

@@ -98,6 +98,16 @@ fn websocket_flush_acknowledgments_follow_wire_order_and_retire_on_close() {
     assert_eq!(request.body, "socket-only");
     request.body.clear();
     request.query = request.query_change("page=1\nlimit=20").unwrap();
+    request.disabled_query = vec![(1, "hidden=1".into())];
+    request.switch_protocol("gRPC", &mut drafts);
+    assert!(request.query.is_empty() && request.disabled_query.is_empty());
+    request.query = "syntax = \"proto3\";".into();
+    request.switch_protocol("HTTP", &mut drafts);
+    assert_eq!(request.query, "page=1&limit=20");
+    assert_eq!(request.disabled_query, [(1, "hidden=1".into())]);
+    request.switch_protocol("gRPC", &mut drafts);
+    assert_eq!(request.query, "syntax = \"proto3\";");
+    request.switch_protocol("WebSocket", &mut drafts);
     let (sender, receiver, gate) = stream::command_channel();
     for (sequence, kind, key, value) in [
         (1, "text", "data", "first"),
