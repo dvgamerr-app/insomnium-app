@@ -426,7 +426,10 @@ fn runner_appcontainer_runs_imported_assertions_and_rejects_mutation_and_network
         environment: "value=original".into(),
         ..Default::default()
     };
-    let run = runner::run_script(&workspace, false, &script.1, &cancel).unwrap();
+    let run_script = |source: &str| {
+        runner::run_script(runner::prepare_script(&workspace, source)?, None, &cancel)
+    };
+    let run = run_script(&script.1).unwrap();
     assert_eq!(run.status, "Script complete · 1 assertion");
     assert!(run.body.contains("imported fixture assertion"));
 
@@ -440,7 +443,7 @@ fn runner_appcontainer_runs_imported_assertions_and_rejects_mutation_and_network
             "environment mutation",
         ),
     ] {
-        let error = runner::run_script(&workspace, false, source, &cancel).unwrap_err();
+        let error = run_script(source).unwrap_err();
         assert!(error.contains(capability), "{error}");
     }
     assert_eq!(workspace.environment, "value=original");
@@ -467,19 +470,16 @@ fn runner_appcontainer_runs_imported_assertions_and_rejects_mutation_and_network
         "Peak job memory: {peak}"
     );
 
-    let error = runner::run_script(
-        &workspace,
-        false,
+    let error = run_script(
         r#"const live = [];
            for (let i = 0; i < 24; i++) {
                live.push(new Uint8Array(8 * 1024 * 1024).fill(i + 1));
            }
            assert.equal(live[23][0], 24);"#,
-        &cancel,
     )
     .unwrap_err();
     assert!(!crate::sandbox::busy(), "{error}");
-    let restarted = runner::run_script(&workspace, false, "assert(true);", &cancel).unwrap();
+    let restarted = run_script("assert(true);").unwrap();
     assert_eq!(restarted.status, "Script complete · 1 assertion");
 }
 

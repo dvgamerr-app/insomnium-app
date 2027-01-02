@@ -1487,8 +1487,12 @@ pub fn recorded_response(workspace: &Workspace) -> Result<std::sync::Arc<Respons
         .latest_response(owner, workspace.active_environment(owner), false)
         .ok_or("No recorded response in the selected environment")?;
     let entry = workspace.history_entry(entry)?;
-    let response = &entry.response;
-    if !response.has_referenceable_status(&entry.request.kind)
+    validate_script_response(&entry.response, &entry.request.kind)?;
+    Ok(entry.response.clone())
+}
+
+fn validate_script_response(response: &Response, kind: &str) -> Result<(), String> {
+    if !response.has_referenceable_status(kind)
         || !response
             .status
             .split_whitespace()
@@ -1501,7 +1505,7 @@ pub fn recorded_response(workspace: &Workspace) -> Result<std::sync::Arc<Respons
     if response.body.len().saturating_add(response.headers.len()) > 512 * 1024 {
         return Err("Script response exceeds 512 KiB".into());
     }
-    Ok(response.clone())
+    Ok(())
 }
 
 fn validate_script_environment(environment: &HashMap<&str, &str>) -> Result<(), String> {
@@ -1689,14 +1693,7 @@ fn unsupported_assertion(frame: &Value) -> Option<&'static str> {
     }
 }
 
-pub fn run_script(
-    workspace: &Workspace,
-    include_response: bool,
-    script: &str,
-    cancel: &AtomicBool,
-) -> Result<Response, String> {
-    use serde_json::json;
-
+pub fn prepare_script(workspace: &Workspace, script: &str) -> Result<Value, String> {
     if script.trim().is_empty() || script.len() > SCRIPT_LIMIT {
         return Err("Enter a script of up to 64 KiB".into());
     }
@@ -1706,20 +1703,27 @@ pub fn run_script(
         .ok_or("No selected request")?;
     let environment = workspace.script_environment(active_request)?;
     validate_script_environment(&environment)?;
+    Ok(serde_json::json!({
+        "script":script,
+        "environment":environment,
+        "activeRequestId":active_request.id.as_str(),
+    }))
+}
+
+pub fn run_script(
+    mut input: Value,
+    response: Option<&Response>,
+    cancel: &AtomicBool,
+) -> Result<Response, String> {
     let start = Instant::now();
-    let recorded = if include_response {
-        let response = recorded_response(workspace)?;
-        Some(script_response(&response))
+    if let Some(response) = response {
+        validate_script_response(response, "HTTP")?;
+        input["recorded"] = script_response(response);
     } else {
-        None
-    };
+        input["recorded"] = Value::Null;
+    }
     let final_frame = execute_script(
-        json!({
-            "recorded":recorded,
-            "script": script,
-            "environment": environment,
-            "activeRequestId": active_request.id.as_str(),
-        }),
+        input,
         start,
         cancel,
         "Script exceeded the 20 second wall limit",

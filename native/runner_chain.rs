@@ -10,7 +10,7 @@ pub(crate) fn mappings(source: &str) -> Result<Vec<(&str, &str)>, String> {
     for line in source.lines().map(str::trim).filter(|s| !s.is_empty()) {
         let (key, path) = line
             .split_once('=')
-            .ok_or("Use variable = $.field in Request chaining")?;
+            .ok_or("Use variable = $.field in Response variables")?;
         let (key, path) = (key.trim(), path.trim());
         if key.is_empty()
             || key.len() > 128
