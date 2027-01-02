@@ -197,16 +197,11 @@ impl<'a> DialOverrides<'a> {
             }
         }
         if let Some(Some(url)) = proxy {
-            let builder = Matcher::builder().all(url.as_str());
-            if Matcher::builder()
+            let matcher = Matcher::builder()
                 .all(url.as_str())
-                .build()
-                .intercept(&Uri::from_static("https://proxy-check.invalid/"))
-                .is_none()
-            {
-                return Err("Invalid gRPC HTTP proxy URL".into());
-            }
-            overrides.proxy = Some(builder.build());
+                .build_strict()
+                .map_err(|_| "Invalid gRPC HTTP proxy URL")?;
+            overrides.proxy = Some(matcher);
             overrides.bypass = bypass.unwrap_or_default();
         }
         overrides.tls.validate()?;
