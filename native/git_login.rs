@@ -34,6 +34,17 @@ fn credential(
     if let Some(namespace) = namespace {
         cmd.env("GCM_NAMESPACE", namespace);
     }
+    credential_output(cmd, input, cancel)?.ok_or_else(|| {
+        "Git sign-in failed or cancelled. Check Git Credential Manager or use Git URL.".into()
+    })
+}
+
+fn credential_output(
+    cmd: std::process::Command,
+    input: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>, String> {
+    check_cancel(cancel)?;
     let (mut child, _job) = windows_job::spawn(cmd)?;
     let mut stdin = child.stdin.take().ok_or("Git sign-in input unavailable")?;
     let stdout = child
@@ -59,10 +70,7 @@ fn credential(
             .map_err(|_| "Could not monitor Git sign-in")?
         {
             if !status.success() {
-                return Err(
-                    "Git sign-in failed or cancelled. Check Git Credential Manager or use Git URL."
-                        .into(),
-                );
+                return Ok(None);
             }
             break;
         }
@@ -73,6 +81,7 @@ fn credential(
         .ok()
         .and_then(Result::ok)
         .filter(|v| v.len() <= 32768)
+        .map(Some)
         .ok_or_else(|| "Could not read Git sign-in result".into())
 }
 
@@ -116,8 +125,73 @@ pub struct Browse {
     pub query: String,
 }
 
+pub struct GithubCredential(Vec<u8>);
+
+pub fn github_identity(cancel: &AtomicBool) -> Result<(Vec<String>, bool), String> {
+    if let Some(credential) = github_cli(cancel)? {
+        let (user, _) = sign_in_fields(&credential.0)?;
+        let login = gh_output(
+            &["api", "--hostname", "github.com", "user", "--jq", ".login"],
+            b"",
+            cancel,
+        )?
+        .ok_or("Could not verify GitHub CLI access")?;
+        if !user.eq_ignore_ascii_case(String::from_utf8_lossy(&login).trim()) {
+            return Err("GitHub CLI account changed. Retry GitHub.".into());
+        }
+        return Ok((vec![user.to_owned()], true));
+    }
+    Ok((github_accounts(false, cancel)?, false))
+}
+
+pub fn github_cli(cancel: &AtomicBool) -> Result<Option<GithubCredential>, String> {
+    let bytes = gh_output(
+        &["auth", "git-credential", "get"],
+        b"protocol=https\nhost=github.com\n\n",
+        cancel,
+    )?;
+    Ok(bytes.filter(|v| !v.is_empty()).map(GithubCredential))
+}
+
+fn gh_output(args: &[&str], input: &[u8], cancel: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(gh) = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("gh.exe"))
+        .find(|file| file.is_file())
+    else {
+        return Ok(None);
+    };
+    let folder = tempfile::tempdir().map_err(|_| "Could not isolate GitHub CLI")?;
+    let mut cmd = crate::background::command(gh);
+    cmd.current_dir(folder.path())
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    credential_output(cmd, input, cancel)
+}
+
+fn sign_in_fields(bytes: &[u8]) -> Result<(&str, &str), String> {
+    let data = std::str::from_utf8(bytes).map_err(|_| "Invalid Git sign-in response")?;
+    let field = |prefix: &str| {
+        data.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .ok_or("Missing Git sign-in details")
+    };
+    let user = field("username=")?;
+    if !valid_account(user) {
+        return Err("Invalid Git account name".into());
+    }
+    Ok((user, field("password=")?))
+}
+
 pub fn repositories(
     browse: Browse,
+    cli: Option<GithubCredential>,
     cancel: &AtomicBool,
 ) -> Result<(String, crate::git_repos::Page), String> {
     let Browse {
@@ -141,27 +215,28 @@ pub fn repositories(
     };
     // GCM's GitLab provider has no account command. An empty PAT namespace forces its sign-in prompt.
     let namespace = fresh.then(|| format!("insomnium-{}", uuid::Uuid::new_v4()));
-    let bytes = credential(
-        &["get"],
-        request.as_bytes(),
-        namespace.as_deref(),
-        !reuse && (gitlab || user.is_none()),
-        cancel,
-    )?;
-    let data = std::str::from_utf8(&bytes).map_err(|_| "Invalid Git sign-in response")?;
-    let field = |prefix: &str| {
-        data.lines()
-            .find_map(|l| l.strip_prefix(prefix))
-            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-            .ok_or("Missing Git sign-in details")
+    let from_cli = cli.is_some();
+    let bytes = if let Some(GithubCredential(bytes)) = cli {
+        if gitlab {
+            return Err("GitHub CLI cannot be used for GitLab".into());
+        }
+        bytes
+    } else {
+        credential(
+            &["get"],
+            request.as_bytes(),
+            namespace.as_deref(),
+            !reuse && (gitlab || user.is_none()),
+            cancel,
+        )?
     };
-    let username = field("username=")?;
-    if !valid_account(username) || user.is_some_and(|user| !user.eq_ignore_ascii_case(username)) {
-        return Err("Git Credential Manager returned a different account".into());
+    let (username, token) = sign_in_fields(&bytes)?;
+    if user.is_some_and(|user| !user.eq_ignore_ascii_case(username)) {
+        return Err("Git account changed. Select your account again.".into());
     }
-    let token = field("password=")?;
+
     let repositories = crate::git_repos::list(gitlab, token, page, forward, &query, cancel)?;
-    if !reuse {
+    if !reuse && !from_cli {
         credential(
             &["store"],
             format!("{target}username={username}\npassword={token}\n\n").as_bytes(),

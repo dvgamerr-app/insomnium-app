@@ -9,15 +9,13 @@ impl Client {
         let prefs = &self.data.preferences;
         let palette = theme::Palette::new(prefs);
         let button = |action, label: &'static str| self.button(action, 0, label, false, cx);
-        let icon_button = |action, glyph, hint: &'static str| {
-            button(action, glyph)
+        let icon_button = |action, hint: &'static str| {
+            button(action, hint)
                 .size(rems(1.75))
                 .border_0()
                 .bg(transparent_black())
-                .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
         };
         let branch = ui.branch.as_deref().unwrap_or("Branch unavailable");
-        let branch_hint = format!("Switch branch · {branch}");
         let branches_open = ui.dock == "branches";
         let commit_options_open = ui.dock == "commit-options";
         let conflict_count = ui
@@ -25,27 +23,25 @@ impl Client {
             .iter()
             .filter(|change| change.status == '!')
             .count();
-        let transfer_label = |verb: &str, ahead: bool| {
-            ui.tracking.map_or_else(
-                || verb.to_owned(),
-                |(a, b)| format!("{verb} ({})", if ahead { a } else { b }),
-            )
-        };
+        let transfer_label =
+            |verb: &str, ahead: bool| match ui.tracking.map(|(a, b)| if ahead { a } else { b }) {
+                Some(count) if count > 0 => format!("{verb} ({count})"),
+                _ => verb.to_owned(),
+            };
         let repository = ui.repository.as_deref().unwrap_or(if ui.remote.is_some() {
             "Team repository"
         } else {
-            "Local repository"
+            "Only on this device"
         });
+        let repo_hint = match &ui.upstream {
+            Some(upstream) => format!("{upstream} · {repository}"),
+            None => repository.to_owned(),
+        };
         let repository = repository
-            .strip_prefix("HTTPS ")
+            .strip_prefix("HTTPS https://")
+            .or_else(|| repository.strip_prefix("SSH git@"))
             .unwrap_or(repository)
             .to_owned();
-        let repository = if let Some(upstream) = &ui.upstream {
-            format!("{upstream} · {repository}")
-        } else {
-            repository
-        };
-        let repo_hint = repository.clone();
 
         let mut body = v_flex()
             .w_full()
@@ -62,15 +58,12 @@ impl Client {
                             .max_w(px(216.))
                             .min_w_0()
                             .overflow_hidden()
-                            .child(controls::icon("chevron-down").ml_2())
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(branch_hint.clone()).build(window, cx)
-                            }),
+                            .child(controls::icon("chevron-down").ml_2()),
                     )
                     .child(div().flex_1())
-                    .child(icon_button("Dock:refresh", "↻", "Refresh Git status"))
-                    .child(icon_button("Dock:settings", "⚙", "Workspace Git settings"))
-                    .child(icon_button("Dock:close", "×", "Close Workspace Git")),
+                    .child(icon_button("Dock:refresh", "Refresh Git status"))
+                    .child(icon_button("Dock:settings", "Workspace Git settings"))
+                    .child(icon_button("Dock:close", "Close")),
             )
             .child(
                 div()
@@ -94,14 +87,12 @@ impl Client {
                     .or_else(|| reference.strip_prefix("refs/remotes/"))
                     .unwrap_or(reference);
                 let current = local.is_some() && local == ui.branch.as_deref();
-                let hint = label.to_owned();
                 branches = branches.child(
                     self.button("Dock:checkout", index, label.to_owned(), current, cx)
                         .w_full()
                         .min_w_0()
                         .justify_start()
-                        .overflow_hidden()
-                        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
+                        .overflow_hidden(),
                 );
             }
             body = body.child(
@@ -123,21 +114,29 @@ impl Client {
             );
         }
 
-        if ui.busy() || ui.checking || ui.offline || ui.failed {
-            let status = if ui.busy() {
-                "Working…"
-            } else if ui.checking {
+        if ui.recovery_pending && !ui.busy() {
+            body = body.child(self.git_recovery_prompt(true, cx));
+        } else if !ui.busy()
+            && (ui.checking
+                || ui.offline
+                || (ui.failed && (ui.output.is_empty() || ui.output != self.message)))
+        {
+            let status = if ui.checking {
                 "Checking for updates…"
             } else if ui.offline {
-                "Offline · You can still commit locally."
+                "Offline · You can still save versions on this device."
             } else {
-                "Git needs attention. Open changes for details."
+                if ui.output.is_empty() {
+                    "Check repository settings and refresh."
+                } else {
+                    &ui.output
+                }
             };
             body = body.child(
                 div()
                     .text_xs()
                     .text_color(palette.secondary_text)
-                    .child(status),
+                    .child(status.to_owned()),
             );
         }
 
@@ -154,13 +153,12 @@ impl Client {
                 },
                 |request| format!("{}   {}", request.request_badge(), request.name),
             );
-            let (status, description, color) = match git_ui::display_status(change.status) {
-                'A' => ("A", "Added", "GET"),
-                'D' => ("D", "Deleted", "DELETE"),
-                '!' => ("!", "Conflict", "DELETE"),
-                _ => ("M", "Modified", "POST"),
+            let (status, color) = match git_ui::display_status(change.status) {
+                'A' => ("Added", "GET"),
+                'D' => ("Deleted", "DELETE"),
+                '!' => ("Conflict", "DELETE"),
+                _ => ("Edited", "POST"),
             };
-            let hint = format!("{description} · {}", change.path);
             changes = changes.child(
                 self.button("Dock:diff", index, name, false, cx)
                     .w_full()
@@ -177,27 +175,24 @@ impl Client {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::method(color, prefs.light))
                             .child(status),
-                    )
-                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
+                    ),
             );
         }
         body =
             body.child(div().pt_1().font_weight(FontWeight::SEMIBOLD).child(
                 if total > CHANGE_LIMIT {
-                    format!("Changes · Showing {CHANGE_LIMIT} of {total}")
+                    format!("Your changes · Showing {CHANGE_LIMIT} of {total}")
+                } else if total == 0 {
+                    "No changes to save".into()
                 } else {
-                    format!("Changes ({total})")
+                    format!("Your changes ({total})")
                 },
             ))
-            .when(ui.changes.is_empty(), |body| {
-                body.child(
-                    div()
-                        .text_color(palette.muted)
-                        .child("No uncommitted changes"),
-                )
-            })
             .when(!ui.changes.is_empty(), |body| body.child(changes));
 
+        if ui.recovery_pending {
+            return body;
+        }
         if conflict_count > 0 {
             let label = if conflict_count == 1 {
                 "Resolve 1 conflict".into()
@@ -209,6 +204,12 @@ impl Client {
             body = body.child(button("Dock:resolve", "Finish merge"));
         } else if !ui.changes.is_empty() && ui.fields.len() > 2 {
             body = body
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.secondary_text)
+                        .child("What changed?"),
+                )
                 .child(self.git_field(60, cx))
                 .child(
                     h_flex()
@@ -216,7 +217,7 @@ impl Client {
                             self.button(
                                 "Dock:commit",
                                 0,
-                                format!("Commit all ({total})"),
+                                format!("Save version on this device ({total})"),
                                 false,
                                 cx,
                             )
@@ -226,7 +227,7 @@ impl Client {
                         )
                         .when(ui.remote.is_some(), |row| {
                             row.child(
-                                icon_button("Dock:commit-options", "⌄", "Commit options")
+                                icon_button("Dock:commit-options", "More save options")
                                     .bg(if commit_options_open {
                                         palette.selected
                                     } else {
@@ -243,7 +244,7 @@ impl Client {
                     body.child(self.button(
                         "Dock:commit-push",
                         0,
-                        format!("Commit all ({total}) & Push"),
+                        format!("Save and share ({total})"),
                         false,
                         cx,
                     ))
@@ -252,18 +253,26 @@ impl Client {
 
         body.child(
             h_flex()
-                .pt_1()
+                .border_t_1()
+                .border_color(palette.divider)
+                .pt_2()
                 .gap_1()
                 .flex_wrap()
                 .when(ui.remote.is_some(), |row| {
-                    row.child(self.button("Dock:push", 0, transfer_label("Push", true), false, cx))
-                        .child(self.button(
-                            "Dock:pull",
-                            0,
-                            transfer_label("Pull", false),
-                            false,
-                            cx,
-                        ))
+                    row.child(self.button(
+                        "Dock:push",
+                        0,
+                        transfer_label("Share saved versions", true),
+                        false,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "Dock:pull",
+                        0,
+                        transfer_label("Get updates", false),
+                        false,
+                        cx,
+                    ))
                 })
                 .when(ui.remote.is_none(), |row| {
                     row.child(button("Dock:setup", "Set up team sync"))
@@ -275,9 +284,22 @@ impl Client {
                         && !ui.merging
                         && conflict_count == 0,
                     |row| row.child(button("Dock:sync", "Sync now")),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .child(
+                    button("Dock:history", "Version history")
+                        .border_0()
+                        .bg(transparent_black()),
                 )
-                .child(button("Dock:history", "History"))
-                .child(button("Dock:all", "View all changes")),
+                .child(
+                    button("Dock:all", "View all changes")
+                        .border_0()
+                        .bg(transparent_black()),
+                ),
         )
     }
 }

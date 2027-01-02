@@ -1,5 +1,6 @@
 #[path = "git_remote.rs"]
 mod git_remote;
+pub(crate) use git_remote::ssh_path;
 #[path = "git_login.rs"]
 pub mod login;
 
@@ -68,10 +69,11 @@ pub enum Action {
     Checkout(String),
     NewBranch(String),
     Merge(String),
-    History,
+    History(usize),
     ConnectRemote {
+        identity: Option<String>,
         url: String,
-        account: Option<String>,
+        account: Option<HostedAccount>,
         branch: Option<String>,
     },
     SetAccount(String),
@@ -104,7 +106,7 @@ impl Action {
             Self::Checkout(_) => "Checkout",
             Self::NewBranch(_) => "New branch",
             Self::Merge(_) => "Merge",
-            Self::History => "History",
+            Self::History(_) => "History",
             Self::ConnectRemote { .. } => "Connect remote",
             Self::SetAccount(_) => "Set account",
             Self::Discard(_) => "Discard",
@@ -441,6 +443,12 @@ impl<'a> Repository<'a> {
         Ok(format!("Configured {remote} for {}.", destination.label()))
     }
 
+    fn ssh_identity(&self, remote: &str) -> Result<Option<String>, String> {
+        let key = format!("remote.{remote}.insomniumIdentity");
+        let path = self.command(&["config", "--local", "--default", "", "--get", &key])?;
+        Ok((!path.trim().is_empty()).then(|| path.trim().to_owned()))
+    }
+
     fn transport(
         &self,
         remote: &str,
@@ -456,7 +464,18 @@ impl<'a> Repository<'a> {
         if destination != self.remote(remote, push)? {
             return Err("The Git remote destination changed".into());
         }
-        self.execute(args, None, None, &destination.transport_config(), true)
+        let identity = if destination.ssh() {
+            self.ssh_identity(remote)?
+        } else {
+            None
+        };
+        self.execute(
+            args,
+            None,
+            None,
+            &destination.transport_config(identity.as_deref())?,
+            true,
+        )
     }
 
     fn fetch(&self, remote: &str, sync: Option<&git_remote::Remote>) -> Result<String, String> {
@@ -863,6 +882,7 @@ fn existing<'a>(folder: &str, cancel: &'a AtomicBool) -> Result<Repository<'a>, 
 }
 
 pub struct WorkspaceStatus {
+    pub recovery_pending: bool,
     pub branch: String,
     pub upstream: Option<String>,
     pub remote: Option<String>,
@@ -871,6 +891,7 @@ pub struct WorkspaceStatus {
     pub incoming: Vec<Change>,
     pub outgoing: Vec<Change>,
     pub repository: Option<String>,
+    pub ssh_identity: Option<String>,
     pub account: Option<String>,
     pub comparison_error: Option<String>,
     pub merging: bool,
@@ -1107,6 +1128,10 @@ pub fn workspace_status(folder: &str, cancel: &AtomicBool) -> Result<WorkspaceSt
     let repository = destination
         .as_ref()
         .map(|(_, destination)| destination.label());
+    let ssh_identity = match (&destination, remote.as_deref()) {
+        (Some((_, dest)), Some(name)) if dest.ssh() => repo.ssh_identity(name)?,
+        _ => None,
+    };
     let account = destination
         .and_then(|(url, _)| hosted_account_key(&url).ok())
         .and_then(|key| repo.command(&["config", "--local", "--get", &key]).ok())
@@ -1114,7 +1139,7 @@ pub fn workspace_status(folder: &str, cancel: &AtomicBool) -> Result<WorkspaceSt
         .filter(|account| login::valid_account(account));
     let merging = repo.optional_oid("MERGE_HEAD")?.is_some();
     let recent = match status.head.as_deref() {
-        Some(head) => repo.command(&["log", "-n", "12", "--format=%h %as %s", head, "--"]),
+        Some(head) => repo.command(&["log", "-1", "--format=%h %as %s", head, "--"]),
         None => Ok(String::new()),
     };
     check_cancel(cancel)?;
@@ -1128,6 +1153,7 @@ pub fn workspace_status(folder: &str, cancel: &AtomicBool) -> Result<WorkspaceSt
         _ => status.branch,
     };
     Ok(WorkspaceStatus {
+        recovery_pending: journal_exists(&journal_path(&repo.root)?)?,
         branch,
         upstream: status.upstream,
         remote,
@@ -1136,6 +1162,7 @@ pub fn workspace_status(folder: &str, cancel: &AtomicBool) -> Result<WorkspaceSt
         incoming,
         outgoing,
         repository,
+        ssh_identity,
         account,
         comparison_error,
         merging,
@@ -1605,6 +1632,7 @@ fn execute_git_bytes(
     let hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut output =
         tempfile::tempfile().map_err(|error| format!("Could not stage Git output: {error}"))?;
+    let mut diagnostics = tempfile::tempfile().map_err(|_| "Cannot capture Git diagnostics")?;
     let mut command = git::git_at(root);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
@@ -1631,7 +1659,11 @@ fn execute_git_bytes(
         .env("GCM_INTERACTIVE", "Never")
         .env("GIT_ASKPASS", "")
         .stdin(stdin)
-        .stderr(Stdio::null())
+        .stderr(
+            diagnostics
+                .try_clone()
+                .map_err(|_| "Cannot capture Git diagnostics")?,
+        )
         .stdout(
             output
                 .try_clone()
@@ -1684,6 +1716,9 @@ fn execute_git_bytes(
         if started.elapsed() >= COMMAND_LIMIT {
             break Err("Git command timed out".into());
         }
+        if diagnostics.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > 1024 * 1024 {
+            break Err("Git diagnostics exceeded the size limit".into());
+        }
         match output.metadata() {
             Ok(metadata) if metadata.len() > limit as u64 => {
                 break Err("Git output exceeds the review limit".into());
@@ -1724,10 +1759,41 @@ fn execute_git_bytes(
     }
     let status = result?;
     if !status.success() && !(args[0] == "merge-base" && status.code() == Some(1)) {
-        return Err(format!(
-            "Git {} failed. Review Git status or configuration.",
-            args[0]
-        ));
+        diagnostics
+            .rewind()
+            .map_err(|_| "Cannot rewind Git diagnostics")?;
+        let mut bytes = Vec::new();
+        diagnostics
+            .take(16384)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Cannot read Git diagnostics")?;
+        // Raw stderr can include credentials and remote-controlled text.
+        let detail = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        let hint = if detail.contains("permission denied")
+            || detail.contains("authentication failed")
+            || detail.contains("could not read username")
+        {
+            "Authentication failed. Check the SSH agent, selected key or Git credentials and repository access."
+        } else if detail.contains("host key verification failed") {
+            "SSH host key not trusted. Verify the host fingerprint in Windows OpenSSH before retrying."
+        } else if detail.contains("could not resolve")
+            || detail.contains("failed to connect")
+            || detail.contains("connection timed out")
+            || detail.contains("connection refused")
+        {
+            "Offline. Check the remote address, network and VPN, then fetch again."
+        } else if detail.contains("does not appear to be a git repository") {
+            "Offline. Verify that the remote folder exists and contains a Git repository."
+        } else if detail.contains("not a git repository") {
+            "Not a Git repository. Initialize Git or open a repository."
+        } else if detail.contains("repository not found") {
+            "Repository not found. Verify the URL and account permissions."
+        } else if detail.contains("non-fast-forward") || detail.contains("fetch first") {
+            "Remote changes detected. Fetch and review incoming commits before pushing."
+        } else {
+            "Review Git status or configuration."
+        };
+        return Err(format!("Git {} failed. {hint}", args[0]));
     }
     output
         .rewind()
@@ -1994,12 +2060,16 @@ pub fn recovery(folder: &str, acknowledge: bool, cancel: &AtomicBool) -> Result<
         return Ok("Git transition acknowledged. The repository was left as-is.".into());
     }
     *review = Some(recovery);
-    let state = if journal.before == current {
+    let state = if journal.before.is_none() {
+        "No pre-operation snapshot is available."
+    } else if journal.before == current {
         "Repository snapshot matches the original."
     } else {
         "Repository snapshot differs from the original."
     };
-    let remote = if journal.remote {
+    let remote = if journal.operation == "Clone" {
+        "\nClone does not publish changes. Check for missing files and staged deletions."
+    } else if journal.remote {
         "\nThe remote outcome may be unknown."
     } else {
         ""
@@ -2464,12 +2534,38 @@ fn hosted_account_key(url: &str) -> Result<String, String> {
     ))
 }
 
-pub(crate) fn clone_account_config(url: &str, account: &str) -> Result<String, String> {
-    if !login::valid_account(account) {
-        return Err("Invalid Git account name".into());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedAccount {
+    pub username: String,
+    pub github_cli: bool,
+}
+
+impl HostedAccount {
+    fn settings(&self, url: &str) -> Result<Vec<(String, String)>, String> {
+        if !login::valid_account(&self.username) {
+            return Err("Invalid Git account name".into());
+        }
+        let key = hosted_account_key(url)?;
+        let mut settings = vec![(key.clone(), self.username.clone())];
+        if self.github_cli {
+            if key != "credential.https://github.com.username" {
+                return Err("GitHub CLI requires a github.com repository".into());
+            }
+            // Reset inherited helpers for this host only, then let gh supply the credential.
+            let helper = "credential.https://github.com.helper";
+            settings.push((helper.into(), String::new()));
+            settings.push((helper.into(), "!gh auth git-credential".into()));
+        }
+        Ok(settings)
     }
-    // A clone option persists the username in this repository for subsequent fetches.
-    Ok(format!("--config={}={account}", hosted_account_key(url)?))
+
+    pub(crate) fn clone_options(&self, url: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .settings(url)?
+            .into_iter()
+            .map(|(key, value)| format!("--config={key}={value}"))
+            .collect())
+    }
 }
 
 fn sync(
@@ -2629,7 +2725,7 @@ fn apply(
     action: Action,
     status: Option<Status>,
     reviewed: Option<&FileReview>,
-    clone_account: Option<&str>,
+    clone_account: Option<&HostedAccount>,
 ) -> Result<String, String> {
     match &action {
         Action::Init => {
@@ -2652,9 +2748,10 @@ fn apply(
                 return Err("Git URL rewriting changed the clone destination".into());
             }
             let _pinned = destination.pin()?;
-            let hint = clone_account
-                .map(|user| clone_account_config(url, user))
-                .transpose()?;
+            let options = clone_account
+                .map(|a| a.clone_options(url))
+                .transpose()?
+                .unwrap_or_default();
             let mut args = vec![
                 "clone",
                 "--template=",
@@ -2662,9 +2759,15 @@ fn apply(
                 "--no-checkout",
                 "--no-local",
             ];
-            args.extend(hint.as_deref());
+            args.extend(options.iter().map(String::as_str));
             args.extend(["--", url.as_str(), "."]);
-            repo.execute(&args, None, None, &destination.transport_config(), true)?;
+            repo.execute(
+                &args,
+                None,
+                None,
+                &destination.transport_config(None)?,
+                true,
+            )?;
             let copied = Repository::new(repo.root.clone(), repo.cancel, true)?;
             let head = copied.oid("HEAD")?;
             copied.check_transition(None, &head, true)?;
@@ -2696,6 +2799,7 @@ fn apply(
             Ok("Pushed the current branch.".into())
         }
         Action::ConnectRemote {
+            identity,
             url,
             account,
             branch,
@@ -2705,18 +2809,29 @@ fn apply(
             let branch = branch.as_deref().unwrap_or(local);
             validate_branch(&repo.root, local, repo.cancel)?;
             validate_branch(&repo.root, branch, repo.cancel)?;
-            let account_key = account
-                .as_deref()
-                .map(|user| {
-                    if !login::valid_account(user) {
-                        return Err("Invalid Git account name".into());
-                    }
-                    hosted_account_key(&url)
-                })
-                .transpose()?;
+            let settings = account
+                .map(|a| a.settings(&url))
+                .transpose()?
+                .unwrap_or_default();
+            let destination = git_remote::capture(&url)?;
+            destination.transport_config(identity.as_deref())?;
             let result = repo.set_remote(remote, &url)?;
-            if let Some((key, account)) = account_key.as_deref().zip(account.as_deref()) {
-                repo.mutate(&["config", "--local", "--replace-all", key, account])?;
+            if destination.ssh() {
+                repo.mutate(&[
+                    "config",
+                    "--local",
+                    "--replace-all",
+                    &format!("remote.{remote}.insomniumIdentity"),
+                    identity.as_deref().unwrap_or(""),
+                ])?;
+            }
+            for (key, value) in settings {
+                let flag = if key.ends_with(".helper") && !value.is_empty() {
+                    "--add"
+                } else {
+                    "--replace-all"
+                };
+                repo.mutate(&["config", "--local", flag, &key, &value])?;
             }
             for (setting, value) in [
                 ("merge", format!("refs/heads/{branch}")),
@@ -2938,7 +3053,7 @@ pub fn run(
 pub fn clone_for_account(
     folder: &str,
     url: String,
-    account: Option<String>,
+    account: Option<HostedAccount>,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     run_with_review(
@@ -2946,7 +3061,7 @@ pub fn clone_for_account(
         "",
         Action::Clone(url),
         None,
-        account.as_deref(),
+        account.as_ref(),
         cancel,
     )
 }
@@ -2966,19 +3081,22 @@ pub(super) fn verify_destination(
 }
 
 pub fn probe_remote(
+    identity: Option<&str>,
     url: &str,
-    account: Option<&str>,
+    account: Option<&HostedAccount>,
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, String> {
     check_cancel(cancel)?;
     let destination = git_remote::capture(url)?;
     let _pinned = destination.pin()?;
-    let mut settings = destination.transport_config();
-    if let Some(user) = account {
-        if !login::valid_account(user) {
-            return Err("Invalid Git account name".into());
-        }
-        settings.push(format!("{}={user}", hosted_account_key(url)?));
+    let mut settings = destination.transport_config(identity)?;
+    if let Some(account) = account {
+        settings.extend(
+            account
+                .settings(url)?
+                .into_iter()
+                .map(|(key, value)| format!("{key}={value}")),
+        );
     }
     let folder = tempfile::tempdir().map_err(|_| "Could not stage the Git remote check")?;
     let repo = Repository::new(folder.path().to_owned(), cancel, false)?;
@@ -3019,9 +3137,10 @@ pub fn probe_remote(
 }
 
 pub fn connect_remote(
+    identity: Option<String>,
     folder: &str,
     url: &str,
-    account: Option<&str>,
+    account: Option<&HostedAccount>,
     branch: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
@@ -3029,8 +3148,9 @@ pub fn connect_remote(
         folder,
         "origin",
         Action::ConnectRemote {
+            identity,
             url: url.into(),
-            account: account.map(str::to_owned),
+            account: account.cloned(),
             branch: branch.map(str::to_owned),
         },
         cancel,
@@ -3091,7 +3211,7 @@ fn run_with_review(
     remote: &str,
     action: Action,
     review: Option<&FileReview>,
-    clone_account: Option<&str>,
+    clone_account: Option<&HostedAccount>,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     check_cancel(cancel)?;
@@ -3127,8 +3247,9 @@ fn run_with_review(
                 .collect::<Vec<_>>()
                 .join("\n"));
         }
-        Action::History => {
-            return repo.command(&["log", "-n", "50", "--format=%h %as %s", "HEAD", "--"]);
+        Action::History(page) => {
+            let skip = format!("--skip={}", page.saturating_mul(50));
+            return repo.command(&["log", "-n", "51", &skip, "--format=%h %as %s", "HEAD", "--"]);
         }
         Action::Remotes => return repo.command(&["remote"]),
         _ => {}

@@ -163,8 +163,17 @@ impl Binding {
         if names == self.folders {
             return Ok(());
         }
+        self.write_manifest(self.name.clone(), names)
+    }
+
+    pub fn rename(&mut self, name: &str) -> Result<(), String> {
+        check_name(name)?;
+        self.write_manifest(Some(name.to_owned()), self.folders.clone())
+    }
+
+    fn write_manifest(&mut self, name: Option<String>, names: Vec<String>) -> Result<(), String> {
         let yaml = serde_yaml_ng::to_string(&Manifest {
-            name: self.name.clone(),
+            name: name.clone(),
             collections: names,
         })
         .map_err(|e| e.to_string())?;
@@ -175,6 +184,7 @@ impl Binding {
             yaml.as_bytes(),
             !self.folders.is_empty(),
         )?;
+        self.name = name;
         self.folders = folders;
         Ok(())
     }

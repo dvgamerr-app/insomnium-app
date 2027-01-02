@@ -12,6 +12,46 @@ pub(super) struct Remote {
     local: Option<(PathBuf, super::FileIdentity)>,
 }
 
+pub(crate) fn ssh_path(value: &str) -> Option<&str> {
+    let (authority, path) = if let Some(url) = value.strip_prefix("ssh://") {
+        let (authority, path) = url.split_once('/')?;
+        let authority = if let Some((host, port)) = authority.rsplit_once(':') {
+            if port.parse::<u16>().ok()? == 0 {
+                return None;
+            }
+            host
+        } else {
+            authority
+        };
+        (authority, path)
+    } else {
+        let (authority, path) = value.split_once(':')?;
+        if !authority.contains('@') {
+            return None;
+        }
+        (authority, path)
+    };
+    let valid = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let host = if let Some((user, host)) = authority.split_once('@') {
+        if !valid(user) {
+            return None;
+        }
+        host
+    } else {
+        authority
+    };
+    (valid(host)
+        && path
+            .split('/')
+            .all(|part| valid(part) && !matches!(part, "." | "..")))
+    .then_some(path)
+}
+
 pub(super) fn capture(expanded: &str) -> Result<Remote, String> {
     if expanded.is_empty()
         || expanded.len() > 8192
@@ -19,6 +59,12 @@ pub(super) fn capture(expanded: &str) -> Result<Remote, String> {
         || expanded.chars().any(char::is_control)
     {
         return Err("Git remote must be a bounded destination without control characters".into());
+    }
+    if ssh_path(expanded).is_some() {
+        return Ok(Remote {
+            destination: expanded.into(),
+            local: None,
+        });
     }
     if let Ok(url) = url::Url::parse(expanded)
         && url.scheme() == "https"
@@ -61,17 +107,61 @@ impl Remote {
         Ok(handles)
     }
 
-    pub(super) fn transport_config(&self) -> Vec<String> {
+    pub(super) fn ssh(&self) -> bool {
+        ssh_path(&self.destination).is_some()
+    }
+
+    pub(super) fn transport_config(&self, identity: Option<&str>) -> Result<Vec<String>, String> {
+        if self.ssh() {
+            let root = std::env::var("SystemRoot").map_err(|_| "Cannot locate Windows OpenSSH")?;
+            let executable = Path::new(&root).join("System32/OpenSSH/ssh.exe");
+            if !executable.is_absolute() || !executable.is_file() || root.contains('\'') {
+                return Err(
+                    "Install the Windows OpenSSH Client optional feature and retry.".into(),
+                );
+            }
+            let mut command = format!(
+                "'{}' -o BatchMode=yes -o StrictHostKeyChecking=yes",
+                executable.display().to_string().replace('\\', "/")
+            );
+            if let Some(path) = identity {
+                if !matches!(Path::new(path).components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+                    || !Path::new(path).is_absolute()
+                    || path.contains(['\'', '%', '$'])
+                    || path.chars().any(char::is_control)
+                    || !Path::new(path).is_file()
+                {
+                    return Err(
+                        "Choose an existing local SSH key without quotes, % or $ in its path."
+                            .into(),
+                    );
+                }
+                command.push_str(&format!(
+                    " -o IdentitiesOnly=yes -i '{}'",
+                    path.replace('\\', "/")
+                ));
+            }
+            return Ok(vec![
+                "protocol.ssh.allow=always".into(),
+                "ssh.variant=ssh".into(),
+                format!("core.sshCommand={command}"),
+            ]);
+        }
+        if identity.is_some() {
+            return Err("A private key requires an SSH URL.".into());
+        }
         let mut settings = vec!["http.followRedirects=false".into()];
         if self.local.is_none() {
             settings.push(format!("http.{}.followRedirects=false", self.destination));
         }
-        settings
+        Ok(settings)
     }
 
     pub(super) fn label(&self) -> String {
         let kind = if self.local.is_some() {
             "Local folder"
+        } else if self.ssh() {
+            "SSH"
         } else {
             "HTTPS"
         };
@@ -80,8 +170,7 @@ impl Remote {
 }
 
 fn local_handles(path: &Path) -> Result<Vec<File>, String> {
-    let invalid =
-        "Git remote must be a credential-free HTTPS URL or an ordinary absolute local folder";
+    let invalid = "Git remote must be a credential-free HTTPS URL, SSH URL or an ordinary absolute local folder";
     if !path.is_absolute() || path.components().count() > 128 {
         return Err(invalid.into());
     }

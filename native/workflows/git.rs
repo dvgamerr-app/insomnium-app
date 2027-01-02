@@ -93,13 +93,30 @@ fn hosted_account_choice_survives_clone_in_each_repository() {
     let root = fixture.path();
     run(root, &["init", "--bare", "--template=", "origin"]);
     let url = "https://github.com/example/collection.git";
+    let account = |user: &str| git_ops::HostedAccount {
+        username: user.into(),
+        github_cli: user == "second",
+    };
     for user in ["first", "second"] {
-        let option = git_ops::clone_account_config(url, user).unwrap();
-        run(
-            root,
-            &["clone", "--template=", &option, "--", "origin", user],
-        );
+        let options = account(user).clone_options(url).unwrap();
+        let mut args = vec!["clone", "--template="];
+        args.extend(options.iter().map(String::as_str));
+        args.extend(["--", "origin", user]);
+        run(root, &args);
     }
+    assert_eq!(
+        run(
+            &root.join("second"),
+            &[
+                "config",
+                "--local",
+                "--get-urlmatch",
+                "credential.helper",
+                url
+            ]
+        ),
+        "!gh auth git-credential"
+    );
     for user in ["first", "second"] {
         assert_eq!(
             run(
@@ -115,8 +132,16 @@ fn hosted_account_choice_survives_clone_in_each_repository() {
             user
         );
     }
-    assert!(git_ops::clone_account_config("https://example.test/team/repo", "first").is_err());
-    assert!(git_ops::clone_account_config(url, "first\npassword=invalid").is_err());
+    assert!(
+        account("first")
+            .clone_options("https://example.test/team/repo")
+            .is_err()
+    );
+    assert!(
+        account("first\npassword=invalid")
+            .clone_options(url)
+            .is_err()
+    );
 }
 
 #[test]
@@ -398,7 +423,7 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
         format!("{ours} {theirs}")
     );
     assert!(!git_ops::merge_in_progress(folder, &cancel).unwrap());
-    assert!(apply(Action::History).contains("Fixture merge"));
+    assert!(apply(Action::History(0)).contains("Fixture merge"));
     assert!(
         status()
             .recent
@@ -419,7 +444,7 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
         alternate.path(),
         &["init", "--bare", "-b", &main, "--template="],
     );
-    let set_remote = |url: &str| git_ops::connect_remote(folder, url, None, None, &cancel);
+    let set_remote = |url: &str| git_ops::connect_remote(None, folder, url, None, None, &cancel);
     let alternate_url = alternate.path().to_str().unwrap();
     set_remote(alternate_url).unwrap();
     assert_eq!(run(root, &["remote", "get-url", "origin"]), alternate_url);
@@ -434,7 +459,7 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
     );
     let bare_url = bare.to_str().unwrap();
     assert!(
-        git_ops::probe_remote(bare_url, None, &cancel)
+        git_ops::probe_remote(None, bare_url, None, &cancel)
             .unwrap()
             .is_empty()
     );
@@ -454,11 +479,11 @@ fn workspace_git_covers_selected_commits_conflicts_and_local_remotes() {
     apply(Action::Push);
     run(bare, &["branch", "release", &base]);
     assert_eq!(
-        git_ops::probe_remote(bare_url, None, &cancel).unwrap(),
+        git_ops::probe_remote(None, bare_url, None, &cancel).unwrap(),
         [main.as_str(), "release"]
     );
     apply(Action::Fetch);
-    git_ops::connect_remote(folder, bare_url, None, Some("release"), &cancel).unwrap();
+    git_ops::connect_remote(None, folder, bare_url, None, Some("release"), &cancel).unwrap();
     assert_eq!(run(root, &["branch", "--show-current"]), main);
     assert_eq!(run(root, &["rev-parse", "HEAD"]), merged);
     let ahead: usize = run(root, &["rev-list", "--count", &format!("{base}..{merged}")])
@@ -798,5 +823,69 @@ fn git_https_refusal_and_cancel_keep_credentials_out_of_local_state() {
     assert_eq!(
         operate(Action::Recovery).unwrap(),
         "No interrupted Git transition"
+    );
+}
+
+#[test]
+fn interrupted_clone_blocks_commit_until_review_and_preserves_unrelated_staging() {
+    let _review_guard = REVIEW_FIXTURES.lock().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let dest = fixture.path().join("workspace");
+    fs::create_dir_all(source.join(".insomnium")).unwrap();
+    fs::create_dir(&dest).unwrap();
+    fs::write(source.join(".insomnium/legacy.yml"), "legacy: true\n").unwrap();
+    run(&source, &["init", "-b", "main", "--template="]);
+    run(&source, &["add", "--all"]);
+    run(
+        &source,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-m",
+            "legacy",
+        ],
+    );
+    let folder = dest.to_str().unwrap();
+    let cancel = AtomicBool::new(false);
+    let apply = |action| git_ops::run(folder, "origin", action, &cancel);
+    let reason = apply(Action::Clone(source.display().to_string())).unwrap_err();
+    assert!(reason.contains("requires workspace.yaml"), "{reason}");
+    let staged = run(&dest, &["diff", "--cached", "--name-status"]);
+    assert!(staged.contains("legacy.yml"));
+    write_workspace(&dest);
+    let commit = || {
+        apply(Action::Commit {
+            message: "Add workspace".into(),
+            paths: vec![],
+            amend: false,
+            push: false,
+        })
+    };
+    assert!(commit().unwrap_err().contains("interrupted Git transition"));
+    assert!(
+        git_ops::workspace_status(folder, &cancel)
+            .unwrap()
+            .recovery_pending
+    );
+    assert!(
+        apply(Action::Recovery)
+            .unwrap()
+            .contains("Interrupted Clone")
+    );
+    git_ops::recovery(folder, true, &cancel).unwrap();
+    assert!(
+        !git_ops::workspace_status(folder, &cancel)
+            .unwrap()
+            .recovery_pending
+    );
+    commit().unwrap();
+    assert_eq!(staged, run(&dest, &["diff", "--cached", "--name-status"]));
+    assert_eq!(
+        run(&dest, &["show", "HEAD:.insomnium/legacy.yml"]),
+        "legacy: true"
     );
 }

@@ -353,7 +353,7 @@ pub struct Preferences {
 
 impl Preferences {
     pub fn editor_size(&self) -> u8 {
-        self.editor_font_size.unwrap_or(15).clamp(10, 32)
+        self.editor_font_size.unwrap_or(14).clamp(10, 32)
     }
 }
 
@@ -749,7 +749,6 @@ impl Workspace {
     pub fn remember_recent(&self, branch: Option<&str>) -> Result<(), String> {
         let default = workspace_path()?;
         let _owner = lock_workspace(&default)?;
-        let file = profile_directory(&default).join(RECENT_WORKSPACES);
         let mut recent = Self::recent_workspaces()?;
         let mut entry = self.recent_workspace(branch);
         if let Some(index) = recent.iter().position(|item| item.root == entry.root) {
@@ -758,6 +757,29 @@ impl Workspace {
         }
         recent.insert(0, entry);
         recent.truncate(MAX_RECENT_WORKSPACES);
+        Self::write_recent(&default, &recent)
+    }
+
+    pub fn update_recent(root: &Path, name: Option<&str>) -> Result<(), String> {
+        let default = workspace_path()?;
+        let _owner = lock_workspace(&default)?;
+        let mut recent = Self::recent_workspaces()?;
+        if let Some(index) = recent
+            .iter()
+            .position(|entry| entry.root.as_deref() == Some(root))
+        {
+            if let Some(name) = name {
+                recent[index].name = name.to_owned();
+            } else {
+                recent.remove(index);
+            }
+            Self::write_recent(&default, &recent)?;
+        }
+        Ok(())
+    }
+
+    fn write_recent(default: &Path, recent: &[RecentWorkspace]) -> Result<(), String> {
+        let file = profile_directory(default).join(RECENT_WORKSPACES);
         let yaml = serde_yaml_ng::to_string(&recent).map_err(|e| e.to_string())?;
         crate::collection::atomic_write(
             &file,
@@ -1057,6 +1079,9 @@ impl Workspace {
         recorded_at_ms: Option<i64>,
         detached: bool,
     ) -> bool {
+        if response.large.is_some() {
+            return false;
+        }
         let mut drop_header = false;
         response.headers = response
             .headers
@@ -1079,9 +1104,6 @@ impl Workspace {
         request.test_script.clear();
         request.outputs.clear();
         request.disabled_headers.clear();
-        if response.large.is_some() {
-            return false;
-        }
         request.disabled_query.clear();
         request.disabled_form.clear();
         let entry = History {

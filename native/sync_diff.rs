@@ -163,7 +163,7 @@ impl Client {
         let preferences = &self.data.preferences;
         let palette = theme::Palette::new(preferences);
         let path = ui.path.as_deref().unwrap_or_default();
-        let close = self.button("Git:close-diff", 0, "×", false, cx).text_xl();
+        let close = self.button("Git:close-diff", 0, "Close", false, cx);
         let content = v_flex().w_full().gap_4().p_6();
         let Some(diff) = &ui.diff else {
             return content
@@ -212,7 +212,7 @@ impl Client {
                 h_flex()
                     .justify_between()
                     .child(
-                        self.button("Git:close-diff", 1, "←  Back to sync", false, cx)
+                        self.button("Git:close-diff", 1, "Back to sync", false, cx)
                             .text_color(palette.accent),
                     )
                     .child(close),
@@ -618,7 +618,7 @@ impl Client {
                         div()
                             .text_2xl()
                             .text_color(theme::method("POST", self.data.preferences.light))
-                            .child("⚠"),
+                            .child(controls::icon("warning")),
                     )
                     .child(title("Resolve conflict").text_2xl())
                     .child(

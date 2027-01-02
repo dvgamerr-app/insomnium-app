@@ -7,7 +7,8 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use url::Url;
 
-const PAGE_SIZE: usize = 20;
+pub const PAGE_SIZE: usize = 20;
+const GITHUB_PAGE: usize = 100;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -75,10 +76,24 @@ async fn scan(
         .user_agent("Insomnium")
         .build()
         .map_err(|_| "Could not configure the repository listing client")?;
+    if !gitlab {
+        let mut entries = Vec::new();
+        for number in 1..=1000 {
+            let (batch, more) = fetch(&client, false, token, number).await?;
+            entries.extend(batch);
+            if !more {
+                return Ok(Page {
+                    entries,
+                    number: 1,
+                    next: false,
+                });
+            }
+        }
+        return Err("GitHub repository list exceeds the page limit".into());
+    }
     let mut number = start;
     for attempt in 0..5 {
-        let mut entries = fetch(&client, gitlab, token, number).await?;
-        let next = entries.len() == PAGE_SIZE;
+        let (mut entries, next) = fetch(&client, true, token, number).await?;
         retain_matching(&mut entries, query);
         if !entries.is_empty() || (forward && !next) || (!forward && number == 1) || attempt == 4 {
             return Ok(Page {
@@ -97,20 +112,24 @@ async fn fetch(
     gitlab: bool,
     token: &str,
     page: usize,
-) -> Result<Vec<Repository>, String> {
+) -> Result<(Vec<Repository>, bool), String> {
     let (endpoint, host) = if gitlab {
         ("https://gitlab.com/api/v4/projects", "gitlab.com")
     } else {
         ("https://api.github.com/user/repos", "github.com")
     };
-    let request = client
-        .get(endpoint)
-        .bearer_auth(token)
-        .query(&[("per_page", PAGE_SIZE), ("page", page)]);
+    let request = client.get(endpoint).bearer_auth(token).query(&[
+        ("per_page", if gitlab { PAGE_SIZE } else { GITHUB_PAGE }),
+        ("page", page),
+    ]);
     let request = if gitlab {
         request.query(&[("membership", "true"), ("order_by", "id"), ("sort", "asc")])
     } else {
-        request.query(&[("sort", "full_name"), ("direction", "asc")])
+        request.query(&[
+            ("affiliation", "owner"),
+            ("sort", "full_name"),
+            ("direction", "asc"),
+        ])
     };
     let mut response = request
         .send()
@@ -148,22 +167,26 @@ fn retain_matching(entries: &mut Vec<Repository>, query: &str) {
     entries.retain(|repo| repo.name.to_ascii_lowercase().contains(&query));
 }
 
-fn decode(body: &[u8], gitlab: bool, host: &str) -> Result<Vec<Repository>, String> {
+fn decode(body: &[u8], gitlab: bool, host: &str) -> Result<(Vec<Repository>, bool), String> {
     #[derive(Deserialize)]
     struct ProviderEntry {
         clone_url: Option<String>,
         http_url_to_repo: Option<String>,
         private: Option<bool>,
+        fork: Option<bool>,
         visibility: Option<String>,
     }
 
     let repositories: Vec<ProviderEntry> = serde_json::from_slice(body)
         .map_err(|_| "The repository provider returned invalid data")?;
-    if repositories.len() > PAGE_SIZE {
+    let limit = if gitlab { PAGE_SIZE } else { GITHUB_PAGE };
+    if repositories.len() > limit {
         return Err("The repository provider returned too many entries".into());
     }
-    repositories
+    let more = repositories.len() == limit;
+    let entries = repositories
         .into_iter()
+        .filter(|repo| gitlab || repo.fork == Some(false))
         .map(|repo| {
             let address = if gitlab {
                 repo.http_url_to_repo
@@ -185,9 +208,10 @@ fn decode(body: &[u8], gitlab: bool, host: &str) -> Result<Vec<Repository>, Stri
             } else {
                 repo.private == Some(true)
             };
-            Ok(Repository { url, name, private })
+            Ok::<_, String>(Repository { url, name, private })
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok((entries, more))
 }
 
 fn clone_url(address: &str, host: &str) -> Option<String> {
@@ -223,15 +247,19 @@ mod tests {
 
     #[test]
     fn provider_pages_keep_visibility_and_filter_on_namespace_and_name() {
-        let github = br#"[{"clone_url":"https://github.com/team/alpha.git","private":true},
-            {"clone_url":"https://github.com/team/other.git","private":false}]"#;
+        let github =
+            br#"[{"clone_url":"https://github.com/team/alpha.git","private":true,"fork":false},
+            {"clone_url":"https://github.com/team/other.git","private":false,"fork":false},
+            {"clone_url":"https://github.com/team/alpha-fork.git","fork":true}]"#;
         let gitlab = br#"[{"http_url_to_repo":"https://gitlab.com/team/nested/alpha.git","visibility":"private"},
             {"http_url_to_repo":"https://gitlab.com/team/other.git","visibility":"internal"}]"#;
         for (fixture, host, lab, name) in [
             (github.as_slice(), "github.com", false, "team/alpha"),
             (gitlab.as_slice(), "gitlab.com", true, "team/nested/alpha"),
         ] {
-            let mut page = decode(fixture, lab, host).unwrap();
+            let (mut page, more) = decode(fixture, lab, host).unwrap();
+            assert!(!more);
+            assert_eq!(page.len(), 2);
             assert!(!page[1].private);
             retain_matching(&mut page, " ALPHA ");
             assert_eq!(page.len(), 1);
