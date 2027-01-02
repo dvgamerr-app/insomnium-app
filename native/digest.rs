@@ -375,7 +375,7 @@ pub(crate) async fn verify(
         .get_all(header)
         .iter()
         .chain(body.trailers.get_all(header).iter());
-    verify_info(proof, &body.bytes, answer, context)?;
+    verify_info(proof, body.bytes.in_memory()?, answer, context)?;
     let mut response = hyper::Response::builder()
         .url(url)
         .status(head.status)

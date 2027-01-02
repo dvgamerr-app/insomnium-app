@@ -301,6 +301,7 @@ pub(super) fn send(
     cancel: &AtomicBool,
     start: Instant,
     original_headers: &[(&str, reqwest::header::HeaderName)],
+    limit: usize,
 ) -> Result<Response, String> {
     let deadline = start + network.timeout;
     remaining(cancel, deadline)?;
@@ -501,7 +502,7 @@ pub(super) fn send(
                 );
             }
             check_challenge_connection(&response.2)?;
-            read_body(&request, &events, cancel, deadline, false)?;
+            read_body(&request, &events, cancel, deadline, None)?;
             let username = wide(auth.username);
             let password = wide(auth.password);
             os(
@@ -530,14 +531,14 @@ pub(super) fn send(
         verified_origin(&request)?;
     }
     let elapsed_to_headers = start.elapsed().as_millis();
-    let mut bytes = read_body(&request, &events, cancel, deadline, true)?;
+    let mut bytes = read_body(&request, &events, cancel, deadline, Some(limit))?;
     let received_bytes = bytes.len();
     timeline.mark(format_args!("WinHTTP body read · {received_bytes} bytes"));
     if network.compression
         && wire.headers().contains_key("accept-encoding")
         && super::response_allows_body(wire.method(), status_code)
     {
-        super::decode_content(&mut bytes, &mut headers, cancel, deadline)?;
+        super::decode_content(&mut bytes, &mut headers, cancel, deadline, limit)?;
     }
     let set_cookies = headers
         .lines()
@@ -549,9 +550,10 @@ pub(super) fn send(
         })
         .collect::<Vec<_>>();
     cookies.set_cookies(&mut set_cookies.iter(), url);
-    let (body, binary) = super::response_body(bytes);
+    let (body, binary, large) = bytes.finish()?;
     let (timeline, elapsed_ms) = timeline.finish(received_bytes);
     Ok(Response {
+        large,
         sent: String::new(),
         status,
         headers,
@@ -609,17 +611,9 @@ fn read_body(
     events: &Events,
     cancel: &AtomicBool,
     deadline: Instant,
-    capture: bool,
-) -> Result<Vec<u8>, String> {
-    let (limit, limit_error) = if capture {
-        (MAX_BODY, "Response body exceeds 20 MiB")
-    } else {
-        (
-            CHALLENGE_BODY_LIMIT,
-            "Windows authentication challenge body exceeds 64 KiB",
-        )
-    };
-    let mut bytes = Vec::new();
+    capture: Option<usize>,
+) -> Result<crate::large_body::Buffer, String> {
+    let mut bytes = crate::large_body::Buffer::default();
     let mut total = 0;
     loop {
         remaining(cancel, deadline)?;
@@ -645,14 +639,15 @@ fn read_body(
             break;
         }
         total += count;
-        if total > limit {
-            return Err(limit_error.into());
+        if capture.is_none() && total > CHALLENGE_BODY_LIMIT {
+            return Err("Windows authentication challenge body exceeds 64 KiB".into());
         }
-        if capture {
+        if let Some(limit) = capture {
             // The read completion transfers this buffer back from WinHTTP to the caller.
-            bytes.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(events.state.read.get().cast::<u8>(), count)
-            });
+            bytes.append(
+                unsafe { std::slice::from_raw_parts(events.state.read.get().cast::<u8>(), count) },
+                limit,
+            )?;
         }
     }
     Ok(bytes)

@@ -310,7 +310,11 @@ pub fn save(
     files::validate_path(destination)?;
     let mut binary;
     let mut text = response.body.as_bytes();
-    let reader: &mut dyn Read = if response.binary {
+    let mut file;
+    let reader: &mut dyn Read = if let Some(large) = &response.large {
+        file = large.reader(0)?;
+        &mut *file
+    } else if response.binary {
         let encoded = encoded_response(
             response,
             BINARY_EXPORT_LIMIT,
@@ -337,12 +341,19 @@ pub fn save(
             break;
         }
         written += count;
-        if response.binary && written > BINARY_EXPORT_LIMIT {
+        if response.large.is_none() && response.binary && written > BINARY_EXPORT_LIMIT {
             return Err("Binary response exceeds 32 MiB".into());
         }
         staged
             .write_all(&chunk[..count])
             .map_err(|error| format!("Could not write response: {error}"))?;
+    }
+    if response
+        .large
+        .as_ref()
+        .is_some_and(|large| written != large.len)
+    {
+        return Err("Incomplete response file".into());
     }
     active()?;
     staged
@@ -380,6 +391,9 @@ fn bounded_response_bytes<'a>(
     limit: usize,
     too_large: &str,
 ) -> Result<Cow<'a, [u8]>, String> {
+    if response.large.is_some() {
+        return Err("Use Download to save the full response".into());
+    }
     let bytes = if response.binary {
         Cow::Owned(
             STANDARD

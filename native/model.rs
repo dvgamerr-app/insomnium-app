@@ -229,6 +229,8 @@ impl Request {
 #[derive(Clone, Debug, Hash, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Response {
+    #[serde(skip)]
+    pub large: Option<crate::large_body::LargeBody>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub timeline: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -1077,6 +1079,9 @@ impl Workspace {
         request.test_script.clear();
         request.outputs.clear();
         request.disabled_headers.clear();
+        if response.large.is_some() {
+            return false;
+        }
         request.disabled_query.clear();
         request.disabled_form.clear();
         let entry = History {

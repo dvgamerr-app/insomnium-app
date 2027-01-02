@@ -328,6 +328,7 @@ pub fn send(
             timeline.mark("< gRPC call ended");
             let (timeline, elapsed_ms) = timeline.finish(result.body.len());
             Ok(Response {
+                large: None,
                 timeline,
                 sent: String::new(),
                 network: serde_json::json!({
@@ -481,6 +482,7 @@ pub fn interactive(
             };
             let (timeline, elapsed_ms) = timeline.finish(result.body.len());
             Ok(Response {
+                large: None,
                 timeline,
                 sent: if retain_sent {
                     format!("[{}]", sent.join(","))
@@ -1844,6 +1846,7 @@ fn inspect_inner(
             };
             let body = schema_summary(&pool, policy.json_mode(), cancel)?;
             Ok(Response {
+                large: None,
                 timeline: String::new(),
                 sent: String::new(),
                 binary: false,

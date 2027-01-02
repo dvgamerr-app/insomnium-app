@@ -11,6 +11,7 @@ thread_local! {
 
 #[derive(Clone)]
 pub(crate) struct Timeline {
+    pub received: Arc<std::sync::atomic::AtomicUsize>,
     state: Arc<Mutex<State>>,
     pub enabled: bool,
 }
@@ -25,6 +26,7 @@ struct State {
 impl Timeline {
     pub fn new(start: Instant) -> Self {
         Self {
+            received: Default::default(),
             state: Arc::new(Mutex::new(State {
                 start,
                 transport_started: false,

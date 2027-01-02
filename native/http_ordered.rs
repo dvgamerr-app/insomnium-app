@@ -177,13 +177,14 @@ impl<'a> Options<'a> {
         cancel: &AtomicBool,
         start: Instant,
         rows: Rows<'_>,
+        limit: usize,
     ) -> Result<Response, String> {
         let deadline = start + self.timeout;
         crate::timeline::Timeline::current(start).capture(|| {
             super::run_exchange(
                 cancel,
                 deadline,
-                self.exchange(wire, jar, cancel, start, deadline, rows),
+                self.exchange(wire, jar, cancel, start, deadline, rows, limit),
             )
         })
     }
@@ -196,6 +197,7 @@ impl<'a> Options<'a> {
         start: Instant,
         deadline: Instant,
         rows: Rows<'_>,
+        limit: usize,
     ) -> Result<Response, String> {
         let timeline = crate::timeline::Timeline::current(start);
         let url = wire.url();
@@ -344,8 +346,7 @@ impl<'a> Options<'a> {
                     String::from_utf8_lossy(value.as_bytes())
                 );
             }
-            let received =
-                super::read_body(response.body_mut(), cancel, deadline, MAX_BODY).await?;
+            let received = super::read_body(response.body_mut(), cancel, deadline, limit).await?;
             timeline.mark(format_args!(
                 "< Body received ({} bytes)",
                 received.bytes.len()
@@ -368,7 +369,7 @@ impl<'a> Options<'a> {
                 return Err("Incomplete close-delimited HTTP response".into());
             }
             if self.compression && allows_body {
-                super::decode_content(&mut bytes, &mut headers, cancel, deadline)?;
+                super::decode_content(&mut bytes, &mut headers, cancel, deadline, limit)?;
             }
             check_cancel(cancel)?;
             if Instant::now() >= deadline {
@@ -376,9 +377,10 @@ impl<'a> Options<'a> {
             }
             jar.set_cookies(&mut response.headers().get_all(SET_COOKIE).iter(), url);
             let body_len = bytes.len();
-            let (body, binary) = super::response_body(bytes);
+            let (body, binary, large) = bytes.finish()?;
             let (timeline, elapsed_ms) = timeline.finish(body_len);
             Ok(Response {
+                large,
                 body,
                 binary,
                 headers,

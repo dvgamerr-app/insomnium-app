@@ -163,6 +163,7 @@ pub fn live_with_settings(
     progress(preview);
     let (timeline, elapsed_ms) = timeline.finish(body.len());
     Ok(Response {
+        large: None,
         timeline,
         sent: String::new(),
         binary: false,

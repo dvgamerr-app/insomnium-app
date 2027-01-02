@@ -212,7 +212,7 @@ pub(crate) fn url_with_query(raw: &str, query: &str) -> Result<Url, String> {
 struct TransferPolicy {
     retries: u32,
     delay: Duration,
-    limit: usize,
+    limit: Option<usize>,
 }
 
 impl TransferPolicy {
@@ -224,7 +224,7 @@ impl TransferPolicy {
         let mut policy = Self {
             retries: 0,
             delay: Duration::ZERO,
-            limit: MAX_BODY,
+            limit: None,
         };
         let mut seen = HashSet::new();
         for line in settings.lines() {
@@ -248,7 +248,7 @@ impl TransferPolicy {
                         policy.delay = Duration::from_millis(number.into())
                     }
                     "max_response_bytes" if (1..=MAX_BODY).contains(&(number as usize)) => {
-                        policy.limit = number as usize
+                        policy.limit = Some(number as usize)
                     }
                     _ => return Err(format!("HTTP setting {key} is out of range")),
                 }
@@ -453,7 +453,7 @@ pub fn send_with_client(
     {
         return Err("Retries require interactive Send without Signing, proxy challenges, CONNECT or exact header routing".into());
     }
-    if policy.limit < MAX_BODY
+    if policy.limit.is_some_and(|limit| limit < MAX_BODY)
         && (exact.is_some() || platform.is_some() || digest_signing || proxy_digest.is_some())
     {
         return Err("Custom response limits require the standard HTTP route without challenge authentication".into());
@@ -565,6 +565,11 @@ pub fn send_with_client(
     }
     check_cancel(cancel)?;
     let mut wire = builder.build().map_err(|e| e.without_url().to_string())?;
+    let limit = policy.limit.unwrap_or(if source == SendMode::Interactive {
+        crate::large_body::MAX_DOWNLOAD
+    } else {
+        MAX_BODY
+    });
     if platform.is_some() || exact.is_some() {
         let cookies = if request.file_cookies.is_empty() {
             if interactive {
@@ -576,10 +581,19 @@ pub fn send_with_client(
             crate::cookies::file_jar(&request.file_cookies, wire.url())?
         };
         if let Some(options) = exact {
-            return options.send(wire, cookies.as_ref(), cancel, start, &rows);
+            return options.send(wire, cookies.as_ref(), cancel, start, &rows, limit);
         }
         if let Some((auth, network)) = platform {
-            return winhttp::send(wire, auth, network, cookies.as_ref(), cancel, start, &rows);
+            return winhttp::send(
+                wire,
+                auth,
+                network,
+                cookies.as_ref(),
+                cancel,
+                start,
+                &rows,
+                limit,
+            );
         }
     }
     let mut timeline = crate::timeline::Timeline::current(start);
@@ -693,7 +707,7 @@ pub fn send_with_client(
                 verified
             } else {
                 let mut body = hyper::Response::<reqwest::Body>::from(response).into_body();
-                read_body(&mut body, cancel, start + timeout, policy.limit).await?
+                read_body(&mut body, cancel, start + timeout, limit).await?
             };
             received.describe_trailers(&mut network);
             let mut bytes = received.bytes;
@@ -701,18 +715,16 @@ pub fn send_with_client(
             if compression && allows_body {
                 let encoded =
                     timeline.enabled && headers.lines().any(|h| h.starts_with("content-encoding:"));
-                decode_content(&mut bytes, &mut headers, cancel, start + timeout)?;
+                decode_content(&mut bytes, &mut headers, cancel, start + timeout, limit)?;
                 if encoded && !headers.lines().any(|h| h.starts_with("content-encoding:")) {
                     timeline.mark(format_args!("Decoded · {} bytes", bytes.len()));
                 }
             }
-            if bytes.len() > policy.limit {
-                return Err(format!("Decoded response exceeds {} bytes", policy.limit));
-            }
             let size = bytes.len();
-            let (body, binary) = response_body(bytes);
+            let (body, binary, large) = bytes.finish()?;
             let (timeline, elapsed_ms) = timeline.finish(size);
             Ok(Response {
+                large,
                 timeline,
                 sent: String::new(),
                 network,
@@ -741,7 +753,7 @@ pub(crate) fn response_body(bytes: Vec<u8>) -> (String, bool) {
 }
 
 pub(crate) struct ReceivedBody {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: crate::large_body::Buffer,
     pub(crate) trailers: HeaderMap,
 }
 
@@ -773,7 +785,15 @@ pub(crate) async fn read_body<B: hyper::body::Body<Data = hyper::body::Bytes> + 
     limit: usize,
 ) -> Result<ReceivedBody, String> {
     use http_body_util::BodyExt;
-    let mut bytes = Vec::new();
+    let mut bytes = crate::large_body::Buffer::default();
+    if let Some(size) = stream.size_hint().exact() {
+        if size > limit as u64 {
+            return Err(format!("Response body exceeds {limit} bytes"));
+        }
+        if size > MAX_BODY as u64 {
+            bytes.spill()?;
+        }
+    }
     let mut trailers = None;
     let mut first_chunk = true;
     let timeline = crate::timeline::Timeline::active();
@@ -793,10 +813,12 @@ pub(crate) async fn read_body<B: hyper::body::Body<Data = hyper::body::Bytes> + 
                 }
                 first_chunk = false;
             }
-            if chunk.len() > limit - bytes.len() {
-                return Err(format!("Response body exceeds {limit} bytes"));
+            bytes.append(chunk, limit)?;
+            if let Some(trace) = &timeline {
+                trace
+                    .received
+                    .store(bytes.len(), std::sync::atomic::Ordering::Relaxed);
             }
-            bytes.extend_from_slice(chunk);
         } else if let Ok(fields) = frame.into_trailers() {
             if fields
                 .iter()
@@ -850,10 +872,11 @@ fn response_allows_body(method: &Method, status: u16) -> bool {
 }
 
 fn decode_content(
-    bytes: &mut Vec<u8>,
+    bytes: &mut crate::large_body::Buffer,
     headers: &mut String,
     cancel: &AtomicBool,
     deadline: Instant,
+    limit: usize,
 ) -> Result<(), String> {
     let encodings: Vec<_> = headers
         .lines()
@@ -866,22 +889,22 @@ fn decode_content(
     if let [encoding] = encodings.as_slice() {
         let decoder: Option<Box<dyn std::io::Read>> = if encoding.eq_ignore_ascii_case("gzip") {
             Some(Box::new(flate2::read::MultiGzDecoder::new(
-                std::io::Cursor::new(std::mem::take(bytes)),
+                std::mem::take(bytes).reader()?,
             )))
         } else if encoding.eq_ignore_ascii_case("br") {
             Some(Box::new(brotli::Decompressor::new(
-                std::io::Cursor::new(std::mem::take(bytes)),
+                std::mem::take(bytes).reader()?,
                 8192,
             )))
         } else if encoding.eq_ignore_ascii_case("deflate") {
             Some(Box::new(flate2::read::ZlibDecoder::new(
-                std::io::Cursor::new(std::mem::take(bytes)),
+                std::mem::take(bytes).reader()?,
             )))
         } else {
             None
         };
         if let Some(mut decoder) = decoder {
-            let mut decoded = Vec::new();
+            let mut decoded = crate::large_body::Buffer::default();
             let mut chunk = [0; 16 * 1024];
             loop {
                 check_cancel(cancel)?;
@@ -898,10 +921,7 @@ fn decode_content(
                 if count == 0 {
                     break;
                 }
-                if decoded.len() + count > MAX_BODY {
-                    return Err("Decompressed HTTP response body exceeds 20 MiB".into());
-                }
-                decoded.extend_from_slice(&chunk[..count]);
+                decoded.append(&chunk[..count], limit)?;
             }
             drop(decoder);
             *bytes = decoded;
