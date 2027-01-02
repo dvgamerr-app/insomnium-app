@@ -1,12 +1,10 @@
 use super::*;
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
 
-const APPEARANCE_KEYWORDS: [&str; 7] = [
+const APPEARANCE_KEYWORDS: [&str; 6] = [
     "theme color scheme mode nocturne dark light",
     "accent color purple blue sky teal green lime amber orange red pink indigo",
     "app zoom size scaling display",
     "editor font size text code json preview",
-    "request panel split layout height width response narrower wider shorter taller",
     "hardware acceleration graphics renderer gpu cpu warp restart adapter",
     "on startup launch continue where i left off open home new request",
 ];
@@ -23,41 +21,11 @@ fn matches_row(query: &str, keywords: &str) -> bool {
         .all(|term| term == "appearance" || keywords.contains(term))
 }
 
-#[derive(Default)]
-pub(super) struct Appearance {
-    split_slider: Option<(Entity<SliderState>, Subscription)>,
-}
-
-fn split_percent(preferences: &model::Preferences) -> u8 {
-    if preferences.split == 0 {
-        50
-    } else {
-        preferences.split.clamp(30, 70)
-    }
-}
-
 impl Client {
     pub(super) fn appearance_matches(query: &str) -> bool {
         APPEARANCE_KEYWORDS
             .iter()
             .any(|keywords| matches_row(query, keywords))
-    }
-
-    pub(super) fn appearance_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let split = f32::from(split_percent(&self.data.preferences));
-        if let Some((slider, _)) = &self.appearance.split_slider {
-            if slider.read(cx).value().start() != split {
-                slider.update(cx, |slider, cx| slider.set_value(split, window, cx));
-            }
-            return;
-        }
-
-        let slider = cx.new(|_| SliderState::new().min(30.).max(70.).default_value(split));
-        let subscription = cx.subscribe_in(&slider, window, |app, _, event, window, cx| {
-            let SliderEvent::Change(value) = event;
-            app.dispatch("Appearance:split", value.start() as usize, window, cx);
-        });
-        self.appearance.split_slider = Some((slider, subscription));
     }
 
     pub(super) fn appearance_action(
@@ -108,14 +76,6 @@ impl Client {
                 preferences.editor_font_size = None;
                 window.refresh();
             }
-            "Appearance:split" => {
-                let split = index.clamp(30, 70) as u8;
-                if split_percent(preferences) == split {
-                    return Ok(());
-                }
-                preferences.split = split;
-            }
-            "Appearance:reset-split" => preferences.split = 0,
             "Appearance:reset-renderer" if cfg!(insomnium_warp) => {
                 preferences.software_rendering = false;
                 self.message = "Hardware acceleration changed. Restart after saving.".into();
@@ -164,8 +124,7 @@ impl Client {
         let button = |action, label| self.button(action, 0, label, false, cx);
         let controls = || h_flex().items_center().gap_2().flex_wrap();
         let selected_accent = theme::accent_index(preferences);
-        let split = split_percent(preferences);
-        let [theme, accent, zoom, font, layout, renderer, startup] = APPEARANCE_KEYWORDS;
+        let [theme, accent, zoom, font, renderer, startup] = APPEARANCE_KEYWORDS;
 
         v_flex()
             .when(matches_row(query, startup), |d| {
@@ -256,12 +215,10 @@ impl Client {
                     preferences.zoom != 0,
                     controls()
                         .child(button("Zoom −", "Zoom −"))
-                        .child(
-                            div().text_sm().child(format!(
-                                "{:.0}%",
-                                f32::from(window.rem_size()) * 100. / 16.
-                            )),
-                        )
+                        .child(div().text_sm().child(format!(
+                            "{:.0}%",
+                            f32::from(window.rem_size()) * 100. / BASE_REM_SIZE
+                        )))
                         .child(button("Zoom +", "Zoom +")),
                 ))
             })
@@ -274,54 +231,15 @@ impl Client {
                         .gap_2()
                         .child(
                             controls()
-                                .child(button("Editor font −", "−"))
+                                .child(button("Editor font −", "Decrease"))
                                 .child(
                                     div()
                                         .text_sm()
                                         .child(format!("{} px", preferences.editor_size())),
                                 )
-                                .child(button("Editor font +", "+")),
+                                .child(button("Editor font +", "Increase")),
                         )
                         .child(json_preview(preferences.editor_size(), &palette)),
-                ))
-            })
-            .when(matches_row(query, layout), |d| {
-                d.child(row(
-                    if narrow {
-                        "Request panel height"
-                    } else {
-                        "Request panel width"
-                    },
-                    "Appearance:reset-split",
-                    split != 50,
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .child(format!("Request {split}% · Response {}%", 100 - split)),
-                        )
-                        .when_some(self.appearance.split_slider.as_ref(), |d, (slider, _)| {
-                            d.child(
-                                div().max_w(rems(18.)).child(
-                                    Slider::new(slider)
-                                        .disabled(!self.command_enabled(
-                                            "Appearance:split",
-                                            usize::from(split),
-                                        ))
-                                        .bg(palette.accent)
-                                        .text_color(palette.accent),
-                                ),
-                            )
-                        })
-                        .child(
-                            controls()
-                                .child(button(
-                                    "Narrower",
-                                    if narrow { "Shorter" } else { "Narrower" },
-                                ))
-                                .child(button("Wider", if narrow { "Taller" } else { "Wider" })),
-                        ),
                 ))
             })
             .when(matches_row(query, renderer), |d| {

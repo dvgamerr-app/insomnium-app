@@ -596,7 +596,6 @@ impl Client {
                 )
             };
             let edit_cell = |action, label: &str| {
-                let tooltip = label.to_owned();
                 self.button(action, index, label.to_owned(), false, cx)
                     .w_full()
                     .min_w_0()
@@ -604,9 +603,6 @@ impl Client {
                     .border_0()
                     .bg(palette.editor)
                     .justify_start()
-                    .tooltip(move |window, cx| {
-                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
-                    })
             };
             let row = h_flex()
                 .gap_2()
@@ -649,15 +645,13 @@ impl Client {
                                 .build(window, cx)
                         }),
                 )
-                .child(
-                    actions_cell().child(
-                        self.button("Var:menu", index, "⋯", state.menu == Some(index), cx)
-                            .tooltip(|window, cx| {
-                                gpui_component::tooltip::Tooltip::new("Variable actions")
-                                    .build(window, cx)
-                            }),
-                    ),
-                );
+                .child(actions_cell().child(self.button(
+                    "Var:menu",
+                    index,
+                    "Variable actions",
+                    state.menu == Some(index),
+                    cx,
+                )));
             content = content.child(row);
             if state.detail == Some(index) {
                 let mut probe = Request::empty_editor();

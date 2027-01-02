@@ -43,6 +43,9 @@ impl Client {
             "Home:new" => "New · New request".into(),
             "Collection:create" => "Collection:create · New collection".into(),
             "History panel" => "History panel · History".into(),
+            "EnvUI:base" => format!("Base environment · {label}"),
+            "EnvUI:select" => format!("Choose env · {label}"),
+            "Workspace:preview" => format!("{action} · {label}"),
             _ => label.to_string(),
         };
         let palette = theme::Palette::new(&self.data.preferences);
@@ -65,7 +68,127 @@ impl Client {
                     }))
             })
             .when(!enabled, |button| button.text_color(palette.muted))
-            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .when(action == "Home:menu", |button| {
+                button.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            })
+    }
+
+    fn sidebar_home(&self, selected: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let p = theme::Palette::new(&self.data.preferences);
+        self.home_button("Home", 0, "Home", cx)
+            .flex_none()
+            .when(selected, |d| {
+                d.bg(p.selected).font_weight(FontWeight::SEMIBOLD)
+            })
+            .child(
+                controls::icon("home")
+                    .w(rems(0.875))
+                    .text_color(if selected { p.accent } else { p.muted }),
+            )
+            .child("Home")
+    }
+
+    pub(super) fn sidebar_item(
+        &self,
+        action: &'static str,
+        index: usize,
+        name: String,
+        selected: bool,
+        current: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let p = theme::Palette::new(&self.data.preferences);
+        let button = self.home_button(action, index, name.clone(), cx);
+        if action == "Workspace:preview" {
+            let root = self.collections.recent[index].root.as_deref();
+            let location = collection_ui::workspace_location(root);
+            let hint = format!("{name}\n{location}");
+            return button
+                .py_2()
+                .when(selected, |d| d.bg(p.selected))
+                .child(
+                    controls::icon(if root.is_some() { "folder" } else { "home" })
+                        .flex_none()
+                        .text_color(p.muted),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    ellipsis()
+                                        .flex_1()
+                                        .when(selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                        .child(name),
+                                )
+                                .when(current, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(p.secondary_text)
+                                            .child("In use"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(location),
+                        ),
+                )
+                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
+        }
+        button
+            .flex_none()
+            .when(selected, |d| {
+                d.bg(p.selected).font_weight(FontWeight::SEMIBOLD)
+            })
+            .child(ellipsis().flex_1().child(name))
+            .when(current, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(rems(0.375))
+                        .rounded_full()
+                        .bg(p.accent),
+                )
+            })
+    }
+
+    pub(super) fn list_sidebar(
+        &self,
+        title: &'static str,
+        add: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Div {
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .px_2()
+            .pt_2()
+            .gap_2()
+            .child(self.sidebar_home(false, cx))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .h(rems(2.25))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(add),
+            )
     }
 
     pub(super) fn home_sidebar(&self, cx: &Context<Self>) -> Div {
@@ -82,13 +205,7 @@ impl Client {
             .child(
                 v_flex()
                     .flex_none()
-                    .child(
-                        self.home_button("Home", 0, "Home", cx)
-                            .bg(p.selected)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(controls::icon("layers").text_color(p.accent))
-                            .child("Home"),
-                    )
+                    .child(self.sidebar_home(true, cx))
                     .child(
                         self.home_button("History panel", 0, "History", cx)
                             .child(controls::icon("history").text_color(p.muted))
@@ -104,11 +221,7 @@ impl Client {
                     .pt_2()
                     .px_1()
                     .child(heading("Workspaces"))
-                    .child(
-                        self.home_button("Workspace:new", 0, "New workspace", cx)
-                            .flex_none()
-                            .child(controls::icon("plus")),
-                    ),
+                    .child(self.workspace_add_button(cx)),
             )
             .child(
                 v_flex()

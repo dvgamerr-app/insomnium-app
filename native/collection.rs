@@ -1354,6 +1354,14 @@ impl Collection {
         Ok(())
     }
 
+    pub(crate) fn request_changed(&self, request: &Request) -> bool {
+        self.index.get(&request.id).is_none_or(|saved| {
+            !same_metadata(&saved.request, request)
+                || saved.request.folder != canonical_folder(&request.folder)
+                || (!request.lazy && saved.details != request_details(request))
+        })
+    }
+
     pub fn evict(&self, request: &mut Request) {
         if !request.lazy
             && self

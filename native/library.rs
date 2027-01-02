@@ -27,6 +27,8 @@ pub struct Library {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Credential {
+    #[serde(skip)]
+    auth_hash: Option<u64>,
     key: Uuid,
     url: String,
     collection: String,
@@ -94,14 +96,25 @@ impl HistorySummary {
     }
 }
 
-fn history_key(history: &[History]) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+fn content_key(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
     let mut hasher = DefaultHasher::new();
-    history.hash(&mut hasher);
+    value.hash(&mut hasher);
     hasher.finish()
 }
 
 impl Library {
+    pub(crate) fn request_changed(&self, request: &Request) -> bool {
+        self.items
+            .get(&request.collection)
+            .is_none_or(|collection| collection.request_changed(request))
+            || self
+                .credentials
+                .get(&request.id)
+                .and_then(|credential| credential.auth_hash)
+                != (!request.auth.is_empty()).then(|| content_key(&request.auth))
+    }
+
     pub fn history_view(&self) -> Self {
         Self {
             profile: self.profile.clone(),
@@ -238,7 +251,7 @@ impl Workspace {
                 self.history.push(entry);
             }
         }
-        self.library.loaded_history = history_key(&self.history);
+        self.library.loaded_history = content_key(&self.history);
         self.validate()?;
         if self.selected < self.requests.len() {
             self.hydrate(self.selected)?
@@ -252,7 +265,7 @@ impl Workspace {
             .iter()
             .skip(history_db::PAGE)
             .any(|row| row.deferred.is_none())
-            || self.library.loaded_history != history_key(&self.history)
+            || self.library.loaded_history != content_key(&self.history)
         {
             return false;
         }
@@ -266,7 +279,7 @@ impl Workspace {
             self.library.positions.insert(pos, pos);
             *row = entry;
         }
-        self.library.loaded_history = history_key(&self.history);
+        self.library.loaded_history = content_key(&self.history);
         true
     }
 
@@ -331,11 +344,12 @@ impl Workspace {
             self.library.empty_collections.remove(&name);
         }
         for r in &mut data.requests {
-            if let Some(secret) = self.library.credentials.get(&r.id)
+            if let Some(secret) = self.library.credentials.get_mut(&r.id)
                 && secret.url == r.url
                 && secret.collection == c.id
             {
                 r.auth = vault::read(secret.key)?;
+                secret.auth_hash = Some(content_key(&r.auth));
             }
         }
         self.requests.extend(data.requests);
@@ -656,6 +670,7 @@ impl Workspace {
             credentials.insert(
                 request.id.clone(),
                 Credential {
+                    auth_hash: Some(content_key(&request.auth)),
                     key,
                     url: request.url.clone(),
                     collection: owner.id.clone(),
@@ -680,7 +695,7 @@ impl Workspace {
             &serde_json::to_vec(&secrets).map_err(|e| e.to_string())?,
         )?);
         self.library.credentials = credentials;
-        let key = history_key(&self.history);
+        let key = content_key(&self.history);
         if self.library.loaded_history != key {
             let batch = history_db::save(dir, self.history.len(), |pos| {
                 let mut row = self.history_entry(&self.history[pos])?.into_owned();

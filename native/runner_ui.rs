@@ -192,9 +192,9 @@ impl Client {
         let stepper = |name: &'static str, action: &'static str, value: usize| {
             line()
                 .child(div().flex_1().text_sm().child(name))
-                .child(self.button(action, 0, "−", false, cx))
+                .child(self.button(action, 0, "Decrease", false, cx))
                 .child(div().text_center().min_w(rems(2.)).child(value.to_string()))
-                .child(self.button(action, 1, "+", false, cx))
+                .child(self.button(action, 1, "Increase", false, cx))
         };
         let presets = |action: &'static str, values: &[usize], selected: usize| {
             line().children(

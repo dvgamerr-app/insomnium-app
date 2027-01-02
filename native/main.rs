@@ -367,6 +367,7 @@ struct RequestList {
 
 impl Render for RequestList {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_height = rems(1.75);
         let client = self.client.clone();
         let count = client
             .upgrade()
@@ -391,26 +392,26 @@ impl Render for RequestList {
                                 && row.index == app.data.selected;
                             let index = row.index;
                             if group && !(app.tree.header_edit&&app.ui.active_tool==Some(Tool::Manage)) && app.tree.edit.as_ref().is_some_and(|(_, path)| path == &app.sidebar.fold_paths[index]) {
-                                let field = &app.fields[31];
-                                return h_flex().w_full().gap_1().h(rems(1.75))
-                                    .child(app.accessibility.field(31, field.read(cx).focus_handle(cx), "")
-                                        .flex_1().min_w_0().child(Input::new(field)))
-                                    .child(app.button("Tree:apply", 0, "Apply", false, cx))
-                                    .child(app.button("Tree:cancel", 0, "Cancel", false, cx));
+                                return h_flex().w_full().h(row_height)
+                                    .child(app.rename_input(31, &app.fields[31], cx));
+                            }
+                            if let Some(input) = app.request_rename_input(row.action, index, cx) {
+                                return h_flex().w_full().h(row_height).child(input);
                             }
                             h_flex()
                                 .group("collection-row")
                                 .w_full()
-                                .rounded_md()
+                                .rounded_lg()
                                 .when(active, |d| d.bg(palette.selected))
                                 .hover(move |s| s.bg(if active { palette.selected } else { palette.hover }))
-                                .h(rems(1.75))
+                                .h_full()
                                 .when(!group,|d|{
                                     let r=&app.data.requests[index];
                                     let drag=tree_ui::RequestDrag(r.id.clone(),format!("{}  {}",r.request_badge(),r.name));
-                                    d.child(div().id(("grip",index)).w(rems(0.85)).flex_none().cursor_move()
-                                      .text_color(palette.muted).opacity(0.).group_hover("collection-row",|s|s.opacity(1.))
-                                      .child("⠿").on_drag(drag,|drag,_,_,cx|cx.new(|_|drag.clone())))
+                                    d.child(controls::drag_grip(("grip",index), &palette, true)
+                                      .w(rems(0.85)).h_full()
+                                      .opacity(0.).group_hover("collection-row",|s|s.opacity(1.))
+                                      .on_drag(drag,|drag,_,_,cx|cx.new(|_|drag.clone())))
                                 })
                                 .child(
                                     app.button(
@@ -428,13 +429,13 @@ impl Render for RequestList {
                                     let r=&app.data.requests[index];
                                     let target=r.id.clone();
                                     let path=Workspace::scope(r);
-                                    let more=app.button("Row:menu",index,"•••",false,cx);
+                                    let more=app.button("Row:menu",index,"Actions",false,cx);
                                     let d=d.on_mouse_down(MouseButton::Right,cx.listener(move|app,_:&MouseDownEvent,window,cx|{
                                         app.dispatch("Row:menu",index,window,cx);cx.stop_propagation();
                                     })).child(if active{more}else{hover(more)});
                                     let accent=palette.primary;
                                     let after=app.tree.insert_after;
-                                    h_flex().h(rems(1.75)).w_full().child(div().id(("request-drop",index)).size_full()
+                                    h_flex().h(row_height).py(px(1.)).w_full().child(div().id(("request-drop",index)).size_full()
                                         .drag_over::<tree_ui::RequestDrag>(move|s,_,_,_|if after{s.border_b_2().border_color(accent)}else{s.border_t_2().border_color(accent)})
                                         .on_drag_move(cx.listener(move|app,event:&gpui::DragMoveEvent<tree_ui::RequestDrag>,_,cx|{
                                             if event.bounds.contains(&event.event.position){
@@ -458,8 +459,8 @@ impl Render for RequestList {
                                         app.dispatch("Collection:tools",index,window,cx);
                                         if let Some((_,point,_))=&mut app.tree.popup{*point=event.position;}
                                         cx.stop_propagation();
-                                    })).child(hover(app.button("Tree:add",index,"＋",false,cx)))
-                                    .child(hover(app.button("Collection:tools",index,"•••",false,cx)))
+                                    })).child(hover(app.button("Tree:add",index,"Add",false,cx)))
+                                    .child(hover(app.button("Collection:tools",index,"Actions",false,cx)))
                                     .map(|d|div().id(("tree-drop",index)).size_full()
                                     .drag_over::<tree_ui::RequestDrag>(move|s,_,_,_|s.bg(accent))
                                     .on_drag_move(cx.listener(move|app,event:&gpui::DragMoveEvent<tree_ui::RequestDrag>,window,cx|{
@@ -473,7 +474,7 @@ impl Render for RequestList {
                                     .drag_over::<tree_ui::GroupDrag>(move|s,_,_,_|s.bg(accent))
                                     .on_drop(cx.listener(move|app,drag:&tree_ui::GroupDrag,window,cx|{
                                         if let Err(e)=app.move_group(&drag.0,&path,window,cx){app.message=e;}cx.notify();
-                                    })).child(d)).map(|row|h_flex().h(rems(1.75)).w_full().child(row))
+                                    })).child(d)).map(|row|h_flex().h(row_height).py(px(1.)).w_full().child(row))
                                 })
                         })
                         .collect::<Vec<_>>()
@@ -522,7 +523,6 @@ struct Client {
     palette: palette::PaletteState,
     env_editor: environment_view::EnvironmentEditor,
     settings_editor: tool_views::SettingsEditor,
-    appearance: appearance::Appearance,
     home: home::Home,
     startup: startup::Startup,
     request_network: request_network::RequestNetworkEditor,
@@ -540,10 +540,14 @@ struct Client {
     resizing: bool,
     only_collection: bool,
     request_history: bool,
+    history_search: Entity<InputState>,
+    history_folds: [std::collections::BTreeSet<tool_views::HistoryGroup>; 2],
     inputs: model::Inputs,
     follow_stream: bool,
     parked_preview: Option<String>,
     response_scroll: ScrollHandle,
+    response_page: Option<(std::sync::Weak<Response>, usize, String)>,
+    page_task: Option<Task<()>>,
     response_editor: Option<(SharedString, Syntax, Entity<InputState>)>,
     recalled: Option<usize>,
     ws_sequence: u64,
@@ -571,6 +575,10 @@ struct Client {
     response_source: ResponseSource,
     saved: u64,
     discard: Option<u64>,
+    exit_prompt: Option<u64>,
+    exit_error: Option<String>,
+    close_after_save: bool,
+    editor_changed: bool,
     data: Workspace,
     fields: Editors,
     pending_fields: Vec<(Option<usize>, usize, String, &'static str)>,
@@ -643,7 +651,6 @@ impl Client {
             palette: Default::default(),
             env_editor: Default::default(),
             settings_editor: Default::default(),
-            appearance: Default::default(),
             home: Default::default(),
             startup: Default::default(),
             request_network: Default::default(),
@@ -669,10 +676,14 @@ impl Client {
             resizing: false,
             only_collection: false,
             request_history: false,
+            history_search: Self::editor(71, "", "Search history", window, cx),
+            history_folds: Default::default(),
             inputs: Default::default(),
             follow_stream: true,
             parked_preview: None,
             response_scroll: ScrollHandle::new(),
+            response_page: None,
+            page_task: None,
             response_editor: None,
             recalled: None,
             ws_sequence: 0,
@@ -707,6 +718,10 @@ impl Client {
             response_source: ResponseSource::Current,
             saved: 0,
             discard: None,
+            exit_prompt: None,
+            exit_error: None,
+            close_after_save: false,
+            editor_changed: false,
             data,
             fields: Editors::default(),
             pending_fields: vec![],
@@ -763,7 +778,18 @@ impl Client {
         if app.request_visible() && !app.data.requests[app.data.selected].url.contains("{{") {
             app.fields[9].read(cx).focus_handle(cx).focus(window);
         }
+        app.check_github_identity(cx);
+        cx.subscribe(&app.history_search, |app, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                app.collections.history_page = 0;
+                app.history_folds[1].clear();
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&app.fields[51], |_, _, cx| cx.notify()).detach();
+        cx.observe(&app.clone_chooser.workspace_search, |_, _, cx| cx.notify())
+            .detach();
         cx.observe(&app.fields[19], |_, _, cx| cx.notify()).detach();
         app
     }
@@ -816,15 +842,15 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
         cx.new(|cx| {
+            if matches!(i, 4 | 20 | 29) {
+                return code_editor::state(value.to_owned(), hint, Syntax::Pairs, window, cx);
+            }
             let input = InputState::new(window, cx)
                 .default_value(value.to_owned())
                 .placeholder(hint);
             if matches!(i, 33 | 56 | OUTPUTS_FIELD) {
                 input.multi_line(true).rows(3)
-            } else if matches!(
-                i,
-                0 | 1 | 2 | 4 | 5 | 13 | 18 | 20 | 26 | 29 | 30 | 34 | 37 | 39 | 46
-            ) {
+            } else if matches!(i, 0 | 1 | 2 | 5 | 13 | 18 | 26 | 30 | 34 | 37 | 39 | 46) {
                 input.multi_line(true).rows(14)
             } else {
                 input.masked(matches!(i, 3 | 16 | 21 | 22 | 24 | 41 | 45 | 50))
@@ -833,6 +859,7 @@ impl Client {
     }
 
     fn refresh_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_environment_preview();
         if self.ui.collection == self.data.editor_request().collection {
             self.load_editor(self.data.selected, window, cx);
         } else {
@@ -879,10 +906,13 @@ impl Client {
         self.ui.response_expanded = false;
         self.ui.request_result = None;
         self.ui.parked_picker = None;
+        self.ui.examples = None;
         self.ui.renaming = None;
         self.tree.rename_id = None;
         self.ui.test_result = None;
+        self.cancel_pending_tests();
         self.ui.cookie_preview = None;
+        self.editor_changed = false;
         self.data.selected = index;
         let request = self.data.editor_request();
         if !request.imported_scripts.is_empty() {
@@ -972,9 +1002,9 @@ impl Client {
                 Ok(entry) => entry
                     .filter(|h| {
                         h.request.method == r.method
-                            && ((h.request.url == r.url && h.request.query == r.query)
-                                || (h.request.url.is_empty()
-                                    && matches!(h.response.status.as_str(), "Error" | "Cancelled")))
+                            && !h.request.url.is_empty()
+                            && h.request.url == r.url
+                            && h.request.query == r.query
                     })
                     .map(|h| h.response.clone()),
             }
@@ -1085,7 +1115,7 @@ impl Client {
             "Method",
             "https://api.example.com",
             "JSONPath, Pointer, XPath or text",
-            "Absolute response file path",
+            "Page",
             "Collection folder",
             "One setting per line · timeout_ms=30000, redirects=5, proxy, ca_pem, identity_pem",
             "HTTPS token endpoint",
@@ -1100,7 +1130,7 @@ impl Client {
             "Redirect URI",
             "PKCE verifier (optional)",
             "HTTPS clone URL or absolute local path",
-            "Test script · explicit execution only",
+            "JavaScript assertions · Run on Send for HTTP and GraphQL",
             "Collection",
             "Named environment",
             "Environment overrides · KEY=value",
@@ -1252,7 +1282,17 @@ impl Client {
         for i in [0, 1, 2, 3, 4, 6, 7, 8, 9, 20, 26, 29, 30, OUTPUTS_FIELD] {
             cx.subscribe(&self.fields[i], move |app, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if matches!(i, 2 | 9 | 30) {
+                    if i == 26 {
+                        app.ui.test_result = None;
+                        app.cancel_pending_tests();
+                        if matches!(app.confirm, Some("Run script" | "Run with response")) {
+                            app.confirm = None;
+                        }
+                    }
+                    if matches!(i, 0..=3 | 6..=9 | 26 | OUTPUTS_FIELD) {
+                        app.editor_changed = true;
+                        cx.notify();
+                    } else if i == 30 {
                         cx.notify();
                     }
                     app.schedule_save(cx)
@@ -1279,6 +1319,8 @@ impl Client {
         self.fields[30].update(cx, |s, cx| s.set_value(vars, window, cx));
     }
     fn capture(&mut self, cx: &App) {
+        self.invalidate_changed_outputs(cx);
+        self.editor_changed = false;
         let mut search_changed = false;
         let get = |i: usize| self.fields[i].read(cx).text().to_string();
         for (key, values, value) in [
@@ -1357,17 +1399,168 @@ impl Client {
             self.invalidate_palette();
         }
     }
-    fn save(&mut self) {
-        self.message = match self.data.save() {
-            Ok(()) => {
-                self.recovering = false;
-                self.storage_settings = Default::default();
-                self.saved = fingerprint(&self.data);
-                self.discard = None;
-                "Saved locally".into()
-            }
-            Err(e) => e,
+    fn request_unsaved(&self, index: usize) -> bool {
+        let r = &self.data.requests[index];
+        (self.editor_changed && self.data.selected == index)
+            || ((self.collections.dirty
+                || self.collections.saving
+                || self.recovering
+                || self.exit_prompt.is_some())
+                && self.data.library.request_changed(r))
+    }
+
+    fn exit_action(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(reviewed) = self.exit_prompt else {
+            return;
         };
+        match action {
+            "Exit:cancel" => {
+                self.exit_prompt = None;
+                self.exit_error = None;
+                if self.collections.dirty {
+                    self.schedule_save(cx);
+                }
+                cx.notify();
+                return;
+            }
+            "Exit:save" => {
+                self.capture(cx);
+                if let Err(error) = cookies::snapshot(&mut self.data.preferences.saved_cookies)
+                    .and_then(|_| self.save_local())
+                {
+                    self.exit_error = Some(error);
+                    cx.notify();
+                    return;
+                }
+            }
+            "Exit:discard" => self.discard = Some(reviewed),
+            _ => return,
+        }
+        match window_menu::request_close(window) {
+            Ok(()) => {
+                self.exit_prompt = None;
+                self.exit_error = None;
+            }
+            Err(error) => {
+                self.discard = None;
+                self.exit_error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn exit_dialog(&self, p: &theme::Palette, cx: &Context<Self>) -> Option<Div> {
+        self.exit_prompt?;
+        let mut names = self
+            .data
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.request_unsaved(*i))
+            .map(|(_, r)| r.name.as_str());
+        let (detail, request) = match names.next() {
+            Some(first) => match names.count() {
+                0 => (
+                    format!("You’ll lose unsaved changes to “{first}”."),
+                    Some(first.to_owned()),
+                ),
+                n => (
+                    format!("You’ll lose unsaved changes to {} requests.", n + 1),
+                    None,
+                ),
+            },
+            None => (
+                "You’ll lose any changes made since the last save.".into(),
+                None,
+            ),
+        };
+        let button = |action, label: &'static str| {
+            self.button(action, 0, label, false, cx)
+                .h(rems(2.25))
+                .min_w(rems(5.))
+                .px_3()
+                .flex_none()
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .child(
+                    v_flex()
+                        .w(rems(32.))
+                        .max_w_full()
+                        .rounded_lg()
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .bg(p.workspace)
+                        .border_1()
+                        .border_color(p.divider)
+                        .child(
+                            v_flex()
+                                .p_5()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Save changes before exiting?"),
+                                )
+                                .child(
+                                    div()
+                                        .id("exit-detail")
+                                        .text_color(p.secondary_text)
+                                        .truncate()
+                                        .child(detail)
+                                        .when_some(request, |d, name| {
+                                            d.tooltip(move |window, cx| {
+                                                gpui_component::tooltip::Tooltip::new(name.clone())
+                                                    .build(window, cx)
+                                            })
+                                        }),
+                                )
+                                .when_some(self.exit_error.clone(), |d, error| {
+                                    d.child(div().text_sm().child(error))
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .border_t_1()
+                                .border_color(p.divider)
+                                .bg(p.sidebar)
+                                .px_5()
+                                .py_3()
+                                .flex_wrap()
+                                .justify_between()
+                                .gap_2()
+                                .child(button("Exit:cancel", "Cancel"))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .flex_wrap()
+                                        .justify_end()
+                                        .child(button("Exit:discard", "Exit Without Saving"))
+                                        .child(button("Exit:save", "Save & Exit")),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    fn save_local(&mut self) -> Result<(), String> {
+        self.data.save()?;
+        self.recovering = false;
+        self.storage_settings = Default::default();
+        self.saved = fingerprint(&self.data);
+        self.discard = None;
+        self.collections.dirty = false;
+        self.collections.timer = None;
+        Ok(())
     }
     fn visible_completions(&self, cx: &App) -> Option<&[String]> {
         let (key, selector, names) = self.completions.as_ref()?;
@@ -1417,6 +1610,7 @@ impl Client {
         self.check_request_auth_override()?;
         let include_response = action == "Run with response";
         let scripted = action == "Run script" || include_response;
+
         let tests = action == "Run + tests";
         let collection_run = action == "Run all" || tests;
         let run = collection_run || scripted;
@@ -1438,7 +1632,15 @@ impl Client {
         } else {
             None
         };
-        let script = read(26, scripted);
+        let script = read(26, scripted || matches!(action, "Send" | "Send raw query"));
+        let manual = if scripted {
+            let response = include_response
+                .then(|| runner::recorded_response(&self.data))
+                .transpose()?;
+            Some((runner::prepare_script(&self.data, &script)?, response))
+        } else {
+            None
+        };
         let signing = self.fields[34].read(cx).value().to_string();
         if inspect && http::uses_platform_auth(&signing) {
             return Err("Windows authentication is unavailable for schema discovery. Clear Signing to continue.".into());
@@ -1564,18 +1766,16 @@ impl Client {
             transient |= private;
             Some(prepared)
         };
-        if run {
+        let tests_on_send = (!scripted && http && !script.trim().is_empty())
+            .then(|| runner::prepare_script(&self.data, &script));
+        if collection_run {
             self.data.hydrate_all()?;
         }
-        let collection = run.then(|| Workspace {
+        let collection = collection_run.then(|| Workspace {
             library: self.data.library.history_view(),
             base: None,
             reviewed_backup: None,
-            history: if scripted {
-                self.data.history.clone()
-            } else {
-                Vec::new()
-            },
+            history: Vec::new(),
             requests: self.data.requests.clone(),
             environment: self.data.environment.clone(),
             private_environment: self.data.private_environment.clone(),
@@ -1591,6 +1791,7 @@ impl Client {
             None
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_pending_tests();
         self.job = Some(cancel.clone());
         self.ws_sequence = 0;
         self.follow_stream = true;
@@ -1601,11 +1802,16 @@ impl Client {
         let streaming =
             interactive || !run && !inspect && matches!(request.kind.as_str(), "WebSocket" | "SSE");
         let (tx, rx, gate) = stream::command_channel();
+        let started = std::time::Instant::now();
+        let trace = timeline::Timeline::new(started);
         let progress = Arc::new(std::sync::Mutex::new(None::<String>));
         self.stream_destination = streaming.then(|| prepared.as_ref().unwrap().url.clone());
         if streaming {
             self.stream_job.set(Arc::downgrade(&cancel));
             self.channel = Some((owner.clone(), tx));
+        }
+        if streaming || (!run && !inspect && matches!(request.kind.as_str(), "HTTP" | "GraphQL")) {
+            let received = trace.received.clone();
             let latest = progress.clone();
             let flag = cancel.clone();
             cx.spawn(async move |this, cx| {
@@ -1614,6 +1820,14 @@ impl Client {
                     let active = this.update(cx, |app, cx| {
                         if !app.job.as_ref().is_some_and(|job| Arc::ptr_eq(job, &flag)) {
                             return false;
+                        }
+                        let bytes = received.load(Ordering::Relaxed);
+                        if bytes >= 1024 * 1024 && !flag.load(Ordering::Relaxed) {
+                            let message = format!("Receiving · {:.1} MiB", bytes as f64 / 1048576.);
+                            if app.message != message {
+                                app.message = message;
+                                cx.notify();
+                            }
                         }
                         if app.follow_stream
                             && app
@@ -1652,22 +1866,29 @@ impl Client {
             if self.run_ui.last.as_ref().is_some_and(|s| s.perf) {
                 self.message = "Running Grafana k6 locally…".into();
             }
-        } else if !scripted {
+        } else if scripted {
+            self.ui.test_result = Some("Running assertions…".into());
+            self.ui.response_tab = Some("Test Results");
+            self.headers = false;
+            self.ui.drawer = None;
+        } else {
             self.ui.test_result = None;
+            self.ui.response_tab = None;
+            self.ui.filter_applied = false;
+            self.headers = false;
             self.response_source = ResponseSource::Current;
             self.transcript = false;
             self.response = None;
             self.formatted = None;
         }
+        let submitted_script = script;
         let running = cancel.clone();
-        let started = std::time::Instant::now();
-        let trace = timeline::Timeline::new(started);
         let worker_trace = trace.clone();
         let task = cx.background_executor().spawn(async move {
+            if let Some((input, response)) = manual {
+                return runner::run_script(input, response.as_deref(), &cancel);
+            }
             if let Some(data) = collection {
-                if scripted {
-                    return runner::run_script(&data, include_response, &script, &cancel);
-                }
                 let (network, signing) = suite_settings.unwrap();
                 let spec = spec.ok_or("Missing Runner plan")?;
                 if spec.perf {
@@ -1761,6 +1982,12 @@ impl Client {
                     app.run_ui.error = if cancelled { None } else { result.as_ref().err().cloned() };
                 }
                 if scripted {
+                    if app.fields[26].read(cx).value() != submitted_script {
+                        app.ui.test_result = None;
+                        app.message = "Script changed. Run the updated assertions.".into();
+                        cx.notify();
+                        return;
+                    }
                     let (summary, report) = match result {
                         Err(error) if cancelled && (sandbox::busy() || error.contains("cleanup")) => (format!("Cancelled · {error}"),String::new()),
                         _ if cancelled => ("Cancelled".to_owned(), String::new()),
@@ -1891,7 +2118,7 @@ impl Client {
                     Ok(response) => {
                         let output_message = if capturing && !detached && app.data.requests.iter().any(|r|r.id==request.id && r.outputs==request.outputs)
                             && (app.data.editor_request().id!=request.id || app.fields[OUTPUTS_FIELD].read(cx).value().as_str()==request.outputs) {
-                            Some(if !response.status.starts_with('2') {
+                            Some(if response.large.is_some() { "Outputs skipped · response is stored in a temporary file".to_owned() } else if !response.status.starts_with('2') {
                                 "Outputs cleared · expected a 2xx response".to_owned()
                             } else {
                                 match app.send_outputs.entry(output_scope).or_default().capture(&request.outputs,&response) {
@@ -1948,6 +2175,7 @@ impl Client {
                         let filter = app.fields[10].read(cx).value();
                         app.formatted = (streaming && !filter.trim().is_empty())
                             .then(|| stream::filter_transcript(&response.body, &filter));
+                        app.ui.filter_applied = app.formatted.is_some();
                         let terminal =
                             streaming && matches!(response.status.as_str(), "Error" | "Cancelled");
                         app.response_source = ResponseSource::Current;
@@ -1956,7 +2184,9 @@ impl Client {
                         if !run && !inspect { app.ui.reply_route = app.response.as_ref().map(|res| request_view::ReplyRoute::new(res,app.data.editor_request())); }
                         app.response_scroll.set_offset(point(px(0.), px(0.)));
                         app.headers = false;
-                        app.message = if too_large {
+                        app.message = if app.response.as_ref().is_some_and(|r|r.large.is_some()) {
+                            "Temporary response · Download to keep the full file. Not saved in History."
+                        } else if too_large {
                             "Result exceeds history capacity. Use Copy or Save file."
                         } else if terminal {
                             "Stream stopped. Check the transcript for message delivery."
@@ -1969,6 +2199,14 @@ impl Client {
                         if let Some(message)=output_message {app.message=message;}
                         if !streaming {
                             app.show_body();
+                        }
+                        if let Some(input) = tests_on_send
+                            && !detached && !cancelled && app.fields[26].read(cx).value() == submitted_script {
+                            if transient || too_large || app.response.as_ref().is_some_and(|r| r.large.is_some()) {
+                                app.ui.test_result = Some("Tests skipped · This response was not saved.".into());
+                            } else {
+                                app.run_response_tests(input, cx);
+                            }
                         }
                     }
                 }
@@ -2408,10 +2646,7 @@ impl Client {
                                 }
                                 0 => "File attached as Base64. Saving includes the file bytes.",
                                 5 => "Review the editor contents before importing.",
-                                12 => "Git folder selected.",
-                                _ => {
-                                    "Destination selected. Choose Save file to write the response."
-                                }
+                                _ => "Git folder selected.",
                             }
                             .into()
                         }
@@ -2497,7 +2732,7 @@ impl Client {
                 picker.page_search = self.fields[51].read(cx).value().trim().to_lowercase();
                 return Ok(());
             }
-            "Choose tag" => {
+            "Choose tag" | "Edit tag" => {
                 if picker.completion.is_some() {
                     return self.accept_output_completion(index, window, cx);
                 }
@@ -2514,6 +2749,9 @@ impl Client {
                     field.focus(window, cx)
                 });
                 self.picker.as_mut().unwrap().chosen = Some(index);
+                if action == "Choose tag" {
+                    return self.edit_tag("Insert expression", 0, window, cx);
+                }
                 return Ok(());
             }
             "Insert expression" => {
@@ -2690,7 +2928,15 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.exit_prompt.is_some() {
+            self.exit_action(action, window, cx);
+            return;
+        }
         if self.ui.renaming.is_some() {
+            if matches!(action, "Tree:apply" | "Tree:cancel") {
+                self.finish_rename(action == "Tree:apply", window, cx);
+                return;
+            }
             self.finish_rename(true, window, cx);
         }
         if action == "Palette result" {
@@ -2710,7 +2956,7 @@ impl Client {
             picker.error = result
                 .as_ref()
                 .err()
-                .filter(|_| matches!(action, "Choose tag" | "Insert expression"))
+                .filter(|_| matches!(action, "Choose tag" | "Edit tag" | "Insert expression"))
                 .cloned();
         }
         if let Err(error) = result {
@@ -3104,6 +3350,9 @@ impl Client {
         if self.dialog && action != "Cancel" {
             return Err("Finish or cancel the Windows file dialog.".into());
         }
+        if action == "Response:page" {
+            return self.load_response_page(index, window, cx);
+        }
         if matches!(action, "Wider" | "Narrower") {
             let split = &mut self.data.preferences.split;
             let current = if *split == 0 { 50 } else { *split };
@@ -3130,12 +3379,6 @@ impl Client {
                 self.import_environment("Env cancel", 0, window, cx)?;
             }
             return Ok(());
-        }
-        if self.can_switch_provider(action)
-            && let Some(cancel) = self.job.take()
-        {
-            cancel.store(true, Ordering::Relaxed);
-            self.clone_chooser.workspace.loading_accounts = false;
         }
         if self.job.is_some() && self.message_tag_action(action, index) {
             self.capture(cx);
@@ -3238,6 +3481,11 @@ impl Client {
                 self.signing.get(&request.id).hash(&mut hash);
             }
         }
+        if action == "Remove output" {
+            index.hash(&mut hash);
+            self.data.editor_request().id.hash(&mut hash);
+            self.data.editor_request().outputs.hash(&mut hash);
+        }
         if action == "Auth adopt" {
             index.hash(&mut hash);
             self.data.auth_choices.hash(&mut hash);
@@ -3255,10 +3503,11 @@ impl Client {
                 "Copy"
                     | "PDF back"
                     | "PDF next"
-                    | "Save file"
-                    | "Browse"
+                    | "Download"
                     | "Save view"
                     | "History scope"
+                    | "History group"
+                    | "History more"
                     | "Clear history"
             )
         {
@@ -3268,7 +3517,12 @@ impl Client {
         }
         if matches!(
             action,
-            "Pick tag" | "Choose tag" | "Tag page" | "Insert expression" | "Dismiss tags"
+            "Pick tag"
+                | "Choose tag"
+                | "Edit tag"
+                | "Tag page"
+                | "Insert expression"
+                | "Dismiss tags"
         ) {
             return self.edit_tag(action, index, window, cx);
         }
@@ -3412,6 +3666,12 @@ impl Client {
             return self.review_reload(confirmed, window, cx);
         }
         if action == "Workspace:settings" {
+            self.check_auth_switch(cx)?;
+            self.load_workspace_list();
+            self.show_tool(Tool::Workspace);
+            return self.collection_action("Workspace:general", 0, window, cx);
+        }
+        if action == "Workspace:git" {
             return self.git_action("Git:settings", 0, window, cx);
         }
         if action.starts_with("Collection:") || action.starts_with("Workspace:") {
@@ -3442,6 +3702,9 @@ impl Client {
             "Text file" | "Base64 file" | "Bind prompt" | "Read OS" | "OS info" | "Bind cookie" => {
                 self.bind_input(action, window, cx)?
             }
+            "Copy output" | "Remove output" | "Edit outputs" | "Add variable" => {
+                return self.manage_outputs(action, index, confirmed, window, cx);
+            }
             "Clear outputs" => {
                 self.send_outputs
                     .remove(&self.data.environment_key(self.data.editor_request()));
@@ -3465,22 +3728,7 @@ impl Client {
                 self.test_pending = None;
                 self.imported_tests = Some((source, tests))
             }
-            "Insert example" => {
-                let example = script_guide::example(index).ok_or("Unknown script example")?;
-                let len = self.fields[26].read(cx).text().len();
-                let separator = if len == 0 { "" } else { "\n\n" };
-                if len + separator.len() + example.len() > runner::SCRIPT_LIMIT {
-                    return Err("Adding this example would exceed the 64 KiB script limit.".into());
-                }
-                self.fields[26].update(cx, |field, cx| {
-                    use gpui_component::input::RopeExt;
-                    field.set_cursor_position(field.text().offset_to_position(len), window, cx);
-                    field.insert(format!("{separator}{example}"), window, cx);
-                });
-                self.ui.drawer = None;
-                self.ui.test_result = None;
-                self.schedule_save(cx);
-            }
+            "Insert example" | "Insert at cursor" => self.insert_example(index, window, cx)?,
             "Load test" | "Load hook" => {
                 let script = if action == "Load hook" {
                     &self
@@ -3513,8 +3761,17 @@ impl Client {
                     self.message = "Review the script before running it.".into()
                 }
             }
+            "Cancel tests" => {
+                self.cancel_pending_tests();
+                self.ui.test_result = Some("Cancelled".into());
+            }
             "Run with response" if !confirmed => {
-                let response = runner::recorded_response(&self.data)?;
+                let response = runner::recorded_response(&self.data).map_err(|error| {
+                    self.ui.test_result = Some(format!("Tests not run\n{error}"));
+                    self.ui.response_tab = Some("Test Results");
+                    self.headers = false;
+                    error
+                })?;
                 self.message = format!(
                     "Click again to share the latest saved {} headers and body ({} B) with this script.",
                     response.status,
@@ -3526,7 +3783,14 @@ impl Client {
                 self.confirm = Some(action);
                 self.message = "Click Run script again to execute this script.".into()
             }
-            "Run script" | "Run with response" => self.start(action, cx)?,
+            "Run script" | "Run with response" => {
+                if let Err(error) = self.start(action, cx) {
+                    self.ui.test_result = Some(format!("Tests not run\n{error}"));
+                    self.ui.response_tab = Some("Test Results");
+                    self.headers = false;
+                    return Err(error);
+                }
+            }
 
             "Pin" => {
                 r.pinned = !r.pinned;
@@ -3549,6 +3813,7 @@ impl Client {
                 self.schedule_save(cx);
             }
             "Filter collection" => self.only_collection = !self.only_collection,
+            "History group" => self.toggle_history_group(index, cx),
             "History scope" => {
                 if index == 1
                     && let ResponseSource::History {
@@ -4409,30 +4674,16 @@ impl Client {
                 self.dialog = true;
                 self.receive_input(5, task, window, cx)
             }
-            "Attach" | "Open" | "Browse" => {
+            "Attach" | "Open" => {
                 let cancel = Arc::new(AtomicBool::new(false));
                 let (field, task) = if action == "Open" {
                     (5, files::pick_import(cx, false, cancel.clone()))
                 } else {
-                    if action == "Attach" {
-                        self.ui.drawer = None;
-                        if http::editor_mode(r) == "multipart" {
-                            (0, files::pick_part(cx, r.body.clone(), cancel.clone()))
-                        } else {
-                            (0, files::pick_import(cx, true, cancel.clone()))
-                        }
+                    self.ui.drawer = None;
+                    if http::editor_mode(r) == "multipart" {
+                        (0, files::pick_part(cx, r.body.clone(), cancel.clone()))
                     } else {
-                        (
-                            11,
-                            files::pick_save(
-                                cx,
-                                &self
-                                    .visible_response()
-                                    .map(AsRef::as_ref)
-                                    .map(response::suggested_name)
-                                    .unwrap_or_else(|| "response.bin".into()),
-                            ),
-                        )
+                        (0, files::pick_import(cx, true, cancel.clone()))
                     }
                 };
                 self.dialog = true;
@@ -4606,10 +4857,9 @@ impl Client {
                 self.data.preferences.monitor = window_menu::monitor_id(window, cx);
                 self.data.preferences.maximized = current.1;
                 cookies::snapshot(&mut self.data.preferences.saved_cookies)?;
-                self.save();
-                if self.message == "Saved locally" {
-                    self.notify_saved(cx);
-                }
+                self.save_local()?;
+                self.message = "Saved locally".into();
+                self.notify_saved(cx);
                 self.watch_collections(cx);
                 self.git_refresh(cx);
             }
@@ -5085,7 +5335,7 @@ impl Client {
                 self.formatted = None
             }
             "Format" => self.format_output(cx)?,
-            "Save file" | "Save view" => {
+            "Download" | "Save view" => {
                 let response = self.visible_response().ok_or("No response")?;
                 let payload = if action == "Save view" {
                     Response {
@@ -5101,32 +5351,38 @@ impl Client {
                 } else {
                     response.clone()
                 };
-                let path = self.fields[11].read(cx).value().to_string();
-                let cancel = Arc::new(AtomicBool::new(false));
-                self.job = Some(cancel.clone());
-                let running = cancel.clone();
-                let owner = self.data.editor_request().id.clone();
-                let target = self.fields[11].clone();
-                self.message = "Saving response…".into();
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { response::save(&payload, &path, &cancel) });
+                let filename = if action == "Save view" {
+                    "response-view.txt".to_owned()
+                } else {
+                    response::suggested_name(response)
+                };
+                let selection = files::pick_save(cx, &filename);
+                let running = Arc::new(AtomicBool::new(false));
+                self.job = Some(running.clone());
+                self.dialog = true;
+                self.message = "Choose where to save the response…".into();
                 cx.spawn(async move |this, cx| {
-                    let result = task.await;
+                    let result = match selection.await {
+                        Ok(Some(path)) => {
+                            let cancel = running.clone();
+                            cx.background_executor()
+                                .spawn(async move { response::save(&payload, &path, &cancel) })
+                                .await
+                        }
+                        Ok(None) => Ok("Cancelled".into()),
+                        Err(error) => Err(error),
+                    };
                     let _ = this.update(cx, |app, cx| {
-                        if app.finish_job(&running).is_none() {
-                            return;
-                        }
-                        if app.data.editor_request().id == owner && app.fields[11] == target {
+                        if app.finish_job(&running).is_some() {
                             app.message = result.unwrap_or_else(|e| e);
+                            cx.notify();
                         }
-                        cx.notify()
                     });
                 })
                 .detach()
             }
             "Raw headers" | "Header text" => self.headers = true,
-            "Test Results" => self.headers = false,
+            "Test Results" | "Response variables" => self.headers = false,
             "cURL" | "PowerShell"
                 if !confirmed
                     && (!r.auth.is_empty()
@@ -5384,7 +5640,7 @@ impl Client {
         self.ui.filter_applied = false;
         self.ui.response_tab = None;
         // The transcript is app-generated UTF-8, regardless of the peer's charset.
-        if self.transcript {
+        if self.transcript || self.response.as_ref().is_some_and(|r| r.large.is_some()) {
             self.formatted = None;
             return;
         }
@@ -5463,6 +5719,9 @@ impl Client {
             }
             return Some(response.body.clone());
         }
+        if self.paged_response().is_some() && response.large.is_none() {
+            return Some(response.body.clone());
+        }
         Some(self.output().to_owned())
     }
     fn output(&self) -> &str {
@@ -5471,7 +5730,7 @@ impl Client {
                 .ui
                 .test_result
                 .as_deref()
-                .unwrap_or("No test results yet. Open Scripts to review and run assertions.");
+                .unwrap_or("No tests have run for this request yet.");
         }
         if self.ui.active_tool == Some(Tool::Runner) {
             return self.visible_response().map_or("", |r| r.body.as_str());
@@ -5481,6 +5740,8 @@ impl Client {
             .map(|r| {
                 if self.headers {
                     r.headers.as_str()
+                } else if let Some((_, text)) = self.current_response_page() {
+                    text
                 } else {
                     self.formatted.as_deref().unwrap_or(&r.body)
                 }
@@ -5504,7 +5765,7 @@ impl Client {
             index
         } else if matches!(
             action,
-            "Choose tag" | "Tag page" | "Insert expression" | "Dismiss tags"
+            "Choose tag" | "Edit tag" | "Tag page" | "Insert expression" | "Dismiss tags"
         ) {
             let Some(picker) = self.picker.as_ref().filter(|picker| {
                 picker
@@ -5523,22 +5784,29 @@ impl Client {
             ("WebSocket", 33) | ("gRPC", 56)
         )
     }
-    fn can_switch_provider(&self, action: &str) -> bool {
-        self.clone_chooser.workspace.loading_accounts
-            && self.collections.mode == "Workspace:clone"
-            && matches!(action, "Collection:gitlab" | "Collection:url")
-    }
-
     fn command_enabled(&self, action: &str, index: usize) -> bool {
+        if self.exit_prompt.is_some() {
+            return action.starts_with("Exit:");
+        }
+        if self.workspace_dialog_open()
+            && !matches!(
+                action,
+                "Workspace:cancel"
+                    | "Workspace:new-options"
+                    | "Workspace:new-git"
+                    | "Workspace:create"
+                    | "Collection:browse"
+                    | "Cancel"
+            )
+        {
+            return false;
+        }
         if matches!(
             action,
             "Choose method" | "Custom method" | "Apply method" | "Change type"
         ) && !self.data.editor_request().uses_http_method()
         {
             return false;
-        }
-        if self.can_switch_provider(action) {
-            return true;
         }
         if action == "Dock:close" {
             return !self.dialog;
@@ -5547,6 +5815,7 @@ impl Client {
             return self.git_ui.remote.is_some()
                 && !self.data.preferences.git_disconnected
                 && !self.git_ui.visible
+                && !self.git_ui.recovery_pending
                 && !self.git_ui.checking
                 && !self.collections.saving
                 && self.collections.page.is_none()
@@ -5554,7 +5823,16 @@ impl Client {
                 && !self.dialog
                 && self.confirm.is_none();
         }
-        if self.git_ui.checking
+        if (self.git_ui.checking
+            || self.git_ui.recovery_pending
+                && !matches!(
+                    action,
+                    "Dock:diff"
+                        | "Dock:history"
+                        | "Dock:refresh"
+                        | "Dock:branches"
+                        | "Git:disconnect-confirm"
+                ))
             && matches!(
                 action,
                 "Dock:commit"
@@ -5603,9 +5881,8 @@ impl Client {
             .as_ref()
             .is_some_and(|(owner, _)| owner.id == self.data.editor_request().id);
         match action {
-            "Pick tag" | "Choose tag" | "Tag page" | "Insert expression" | "Dismiss tags" => {
-                self.job.is_none() || self.message_tag_action(action, index)
-            }
+            "Pick tag" | "Choose tag" | "Edit tag" | "Tag page" | "Insert expression"
+            | "Dismiss tags" => self.job.is_none() || self.message_tag_action(action, index),
             "Git:toggle" | "Git:close-diff" => true,
             "Cancel" => {
                 self.job.is_some()
@@ -5613,7 +5890,7 @@ impl Client {
                     || (self.panel == 5 && self.env_review.is_some())
             }
             "Fold" | "Narrower" | "Wider" | "History panel" | "Console" | "Search commands"
-            | "Response options" | "Download" | "Expand response" | "Find response" => true,
+            | "Response options" | "Expand response" | "Find response" => true,
             "Pause view" | "Follow" | "Text" | "JSON" | "Binary" | "Ping" | "Close WS" => active,
             "Commit" | "EOF" => active && !self.grpc_eof,
             "Recall" | "Store message" | "Duplicate message" | "Update message"
@@ -5638,6 +5915,8 @@ impl Client {
             "Timeline" => self.response.is_some() && self.job.is_none(),
             "Copy" if self.ui.response_tab == Some("Test Results") => self.ui.test_result.is_some(),
             "Preview" if index == 1 => self.job.is_none() || active,
+            "Response:page" => self.job.is_none() && self.paged_response().is_some(),
+            "Download" | "Save view" => self.visible_response().is_some() && self.job.is_none(),
             "Format" | "Copy" => {
                 self.visible_response().is_some() && (self.job.is_none() || active)
             }
@@ -5649,9 +5928,18 @@ impl Client {
     }
 }
 
+const BASE_REM_SIZE: f32 = 15.;
+
 impl Render for Client {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.exit_prompt.is_none()
+            && let Some(layer) = self.script_help_layer(window, cx)
+        {
+            return layer;
+        }
+        self.prepare_examples(window);
         self.git_prepare(window, cx);
+        self.prepare_clone_dialog(window, cx);
         if self.ui.active_tool == Some(Tool::Manage) {
             match self.ui.manage_section {
                 2 => self.prepare_variables(window, cx),
@@ -5693,6 +5981,9 @@ impl Render for Client {
             self.fields.0[*i] = Some(Self::editor(*i, value, hint, window, cx));
             false
         });
+        if self.ui.active_tool == Some(Tool::Workspace) && self.collections.recent.is_empty() {
+            self.load_workspace_list();
+        }
         self.prepare_collection_preview(cx);
         self.settings_prepare(window, cx);
         self.environment_prepare(window, cx);
@@ -5701,11 +5992,7 @@ impl Render for Client {
         let request_view = self.request_visible();
         let width = f32::from(window.viewport_size().width);
         let narrow = width < 970.;
-        let full_picker = self.picker.as_ref().is_some_and(|p| p.completion.is_none());
-        let show_result = (request_view
-            && !(full_picker
-                && (narrow
-                    || self.data.preferences.split < 45 && self.data.preferences.split != 0)))
+        let show_result = request_view
             || (tool == Some(Tool::Import) && self.ui.request_result.is_some())
             || (tool == Some(Tool::History)
                 && matches!(self.response_source, ResponseSource::History { .. }));
@@ -5714,8 +6001,10 @@ impl Render for Client {
             .as_ref()
             .is_some_and(|(owner, _)| owner.id == self.data.editor_request().id);
         let live_preview = live && matches!(self.response_source, ResponseSource::Live);
+        let variables_tab = request_view && self.ui.response_tab == Some("Response variables");
         let tests_tab = self.ui.response_tab == Some("Test Results");
         if show_result
+            && !variables_tab
             && (self.response.is_some() || tests_tab)
             && !live_preview
             && self.picture.is_none()
@@ -5726,6 +6015,12 @@ impl Render for Client {
                 Some("Timeline") => Syntax::Timeline,
                 Some("Test Results") => Syntax::Results,
                 Some("Header text") => Syntax::Pairs,
+                _ if self
+                    .paged_response()
+                    .is_some_and(|r| r.body.trim_start().starts_with(['{', '['])) =>
+                {
+                    Syntax::Json
+                }
                 _ => Syntax::body(preview.trim_start().starts_with(['{', '['])),
             };
             if self
@@ -5734,16 +6029,25 @@ impl Render for Client {
                 .is_none_or(|(text, mode, _)| *mode != syntax || text.as_ref() != preview)
             {
                 let text = SharedString::from(preview.to_owned());
-                let editor = cx.new(|cx| code_editor::state(text.clone(), "", syntax, window, cx));
+                let paged = self.paged_response().is_some();
+                let display = if paged {
+                    SharedString::from(large_body::preview(preview, syntax == Syntax::Json))
+                } else {
+                    text.clone()
+                };
+                let editor = cx.new(|cx| {
+                    let state = code_editor::state(display, "", syntax, window, cx);
+                    if paged { state.soft_wrap(false) } else { state }
+                });
+                self.ui.output_hover = None;
                 self.response_editor = Some((text, syntax, editor));
             }
         } else {
             self.response_editor = None;
         }
         self.ui.update(&self.message);
-        let scale =
-            ((width - 1100.) / 115.).round().clamp(0., 4.) as i8 + self.data.preferences.zoom;
-        window.set_rem_size(px(16. + f32::from(scale)));
+        let scale = self.data.preferences.zoom;
+        window.set_rem_size(px(BASE_REM_SIZE + f32::from(scale)));
         let r = self.data.editor_request();
         if request_view && r.kind == "gRPC" && self.panel == 0 {
             if self
@@ -5760,7 +6064,10 @@ impl Render for Client {
         self.accessibility.begin(
             self.menu_open,
             self.dialog,
-            self.delete_prompt().is_some(),
+            self.exit_prompt.is_some()
+                || self.delete_prompt().is_some()
+                || self.workspace_dialog_open()
+                || self.clone_dialog_open(),
             window,
         );
         let search = if self.fields[19].read(cx).text().len() == 0 {
@@ -5806,7 +6113,10 @@ impl Render for Client {
             },
         );
         let scroll = self.accessibility.requests(
-            if matches!(tool, Some(Tool::Settings | Tool::Home)) {
+            if matches!(
+                tool,
+                Some(Tool::Settings | Tool::Home | Tool::Workspace | Tool::Environment)
+            ) {
                 &[]
             } else {
                 &self.sidebar.rows
@@ -5851,6 +6161,7 @@ impl Render for Client {
         };
         let topbar = self.topbar(window, cx);
         let editor_size = prefs.editor_size();
+        let completion_offset = self.completion_offset(window, cx);
         let field = |i: usize| {
             self.accessibility
                 .field(
@@ -5873,6 +6184,8 @@ impl Render for Client {
                 } else {
                     Input::new(&self.fields[i]).into_any_element()
                 })
+                .relative()
+                .children(self.completion_popup(i, completion_offset, cx))
         };
         // The outer editor scrolls when space runs out. Nested lists must retain a viewport.
         let nested = |pane, id| self.accessibility.pane(pane, id, cx).flex_shrink_0();
@@ -5917,89 +6230,69 @@ impl Render for Client {
             }
         } else if tool == Some(Tool::History) {
             self.history_view(&palette, cx)
+        } else if tool == Some(Tool::Workspace) {
+            self.workspace_sidebar(cx)
+        } else if tool == Some(Tool::Environment) {
+            self.environment_sidebar(cx)
         } else {
-            v_flex()
-                .size_full()
-                .px_2()
-                .gap_2()
-                .child(
-                    self.button("Home", 0, "← Home", false, cx)
-                        .mt_1()
-                        .w_full()
-                        .justify_start()
-                        .border_0()
-                        .text_color(palette.secondary_text),
-                )
-                .child(
+            self.list_sidebar(
+                "Collections",
+                self.button("Collection:menu", 0, "Add", false, cx),
+                cx,
+            )
+            .when(self.recovering, |d| {
+                d.child(
                     line()
-                        .px_2()
-                        .h(rems(2.25))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Collections"),
-                        )
-                        .child(self.button("Collection:menu", 0, "＋", false, cx)),
+                        .flex_wrap()
+                        .child(key("Restore backup"))
+                        .child(key("Repair")),
                 )
-                .when(self.recovering, |d| {
-                    d.child(
-                        line()
-                            .flex_wrap()
-                            .child(key("Restore backup"))
-                            .child(key("Repair")),
-                    )
-                })
-                .child(
-                    line()
-                        .px_1()
-                        .child(div().flex_1().min_w_0().child(field(19)))
-                        .when(
-                            !self.sidebar.single_collection || self.only_collection,
-                            |d| {
-                                d.child(self.button(
-                                    "Filter collection",
-                                    0,
-                                    if self.only_collection {
-                                        "Current"
-                                    } else {
-                                        "All"
-                                    },
-                                    self.only_collection,
-                                    cx,
-                                ))
-                            },
-                        ),
-                )
-                .when(
-                    self.sidebar.searching()
-                        || self.only_collection
-                        || self.data.requests.is_empty(),
-                    |d| d.child(self.sidebar_search_status(&palette, cx)),
-                )
-                .child(requests)
-                .child(
-                    line()
-                        .border_t_1()
-                        .border_color(palette.divider)
-                        .py_1()
-                        .child(self.button(
-                            "History panel",
-                            0,
-                            "History",
-                            tool == Some(Tool::History),
-                            cx,
-                        )),
-                )
+            })
+            .child(
+                line()
+                    .px_2()
+                    .child(div().flex_1().min_w_0().child(field(19)))
+                    .when(
+                        !self.sidebar.single_collection || self.only_collection,
+                        |d| {
+                            d.child(self.button(
+                                "Filter collection",
+                                0,
+                                if self.only_collection {
+                                    "Current"
+                                } else {
+                                    "All"
+                                },
+                                self.only_collection,
+                                cx,
+                            ))
+                        },
+                    ),
+            )
+            .when(
+                self.sidebar.searching() || self.only_collection || self.data.requests.is_empty(),
+                |d| d.child(self.sidebar_search_status(&palette, cx)),
+            )
+            .child(requests)
+            .child(
+                line()
+                    .border_t_1()
+                    .border_color(palette.divider)
+                    .py_1()
+                    .child(self.button(
+                        "History panel",
+                        0,
+                        "History",
+                        tool == Some(Tool::History),
+                        cx,
+                    )),
+            )
         };
         let sidebar = div()
             .w(px(sidebar_width))
             .h_full()
             .flex_none()
             .bg(palette.sidebar)
-            .border_r_1()
-            .border_color(palette.divider)
             .relative()
             .child(sidebar)
             .child(
@@ -6011,7 +6304,11 @@ impl Render for Client {
                     .h_full()
                     .w(px(5.))
                     .cursor_col_resize()
-                    .hover(|d| d.bg(palette.accent))
+                    .border_r_2()
+                    .border_color(palette.accent)
+                    .when(!self.home.resizing, |d| {
+                        d.opacity(0.).hover(|d| d.opacity(1.))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|app, event: &MouseDownEvent, _, cx| {
@@ -6028,6 +6325,7 @@ impl Render for Client {
             );
         let expanded = self.ui.response_expanded && show_result;
         let controls = (request_view && !expanded).then(|| {
+            let actions = h_flex().flex_none().w(rems(7.5)).h(rems(2.25));
             line()
                 .group("url-tools")
                 .flex_none()
@@ -6075,12 +6373,11 @@ impl Render for Client {
                     if self.job.is_some()
                         || matches!(self.confirm, Some("Read OS" | "OS info" | "Bind cookie"))
                     {
-                        div().w(rems(7.5)).child(key("Cancel").w_full())
+                        actions.child(key("Cancel").size_full())
                     } else {
-                        h_flex()
-                            .w(rems(7.5))
-                            .child(self.button("Send", 0, "Send", true, cx).flex_1())
-                            .child(key("Send options"))
+                        actions
+                            .child(self.button("Send", 0, "Send", true, cx).flex_1().h_full())
+                            .child(key("Send options").h_full())
                     },
                 )
         });
@@ -6162,7 +6459,7 @@ impl Render for Client {
                         .w(rems(10.))
                         .when(r.uses_http_method(), |d| {
                             d.child(
-                                self.button("Protocol", 1, "‹ Methods", false, cx)
+                                self.button("Protocol", 1, "Methods", false, cx)
                                     .w_full()
                                     .justify_start(),
                             )
@@ -6196,7 +6493,7 @@ impl Render for Client {
                             .child(
                                 line()
                                     .justify_between()
-                                    .child(self.button("Protocol", 1, "‹ Methods", false, cx))
+                                    .child(self.button("Protocol", 1, "Methods", false, cx))
                                     .child(self.button("Apply method", 0, "Apply", false, cx)),
                             )
                     }
@@ -6299,7 +6596,7 @@ impl Render for Client {
                 .filter(|p| !p.trim().is_empty())
                 .count(),
         });
-        let form = self.panel != 0 || r.kind != "HTTP" || self.picker.is_some();
+        let form = self.panel != 0 || r.kind != "HTTP";
         let editor = match tool {
 Some(Tool::Runner) if self.data.requests.is_empty() && self.runner_report.is_none() => v_flex().size_full().items_center().justify_center().gap_2()
     .child("Add a request before starting a run")
@@ -6326,60 +6623,20 @@ _=>div().size_full().child(v_flex().w_full()
             .bg(palette.editor)
             .map(|pane| self.accessibility.pane(pane, "editor-pane", cx))
             .overflow_y_scroll()
-            .when(request_view,|d|d.child(h_flex().group("tab-tools").min_h(rems(2.6)).when(form,|d|d.mx(rems(-0.75))).flex_none().flex_wrap().px_1().border_b_1().border_color(palette.divider)
+            .when(request_view,|d|d.child(h_flex().group("tab-tools").h(rems(2.6)).when(form,|d|d.mx(rems(-0.75))).flex_none().px_1().border_b_1().border_color(palette.divider)
+            .child(h_flex().id("request-panel-tabs").flex_1().min_w_0().h_full().overflow_x_scroll()
             .children([2,1,0,8].map(|i|self.button("Tab",i,PANELS[i],self.panel==i || i==1 && self.panel==3,cx)
                 .when(i==2 && params_count>0, |d|d.gap_1().child(div().text_xs().bg(palette.hover).rounded_sm().px_1().child(params_count.to_string())))))
-            .child(div().flex_1()).child(reveal(key("Signing"),"tab-tools")).child(if r.pinned {self.button("Pin",0,"Pin",true,cx)} else {reveal(key("Pin"),"tab-tools")}).child(key("Request options"))))
+            .child(div().flex_1()).child(reveal(key("Signing"),"tab-tools")).child(if r.pinned {self.button("Pin",0,"Pin",true,cx)} else {reveal(key("Pin"),"tab-tools")})).child(key("Request options"))))
             .when(self.panel==2, |d|d.when_some(url_preview,|d,preview|d.child(v_flex().gap_1().flex_none()
                 .child(caption("URL preview · before variable substitution"))
                 .child(div().id("url-preview").overflow_x_scroll().whitespace_nowrap().text_sm().font_family("Consolas").child(preview.map(|(url,_)|url).unwrap_or_else(|_|"Check URL and parameters".into()))))))
             .when(!matches!(self.panel,0..=3|8),|d|d.child(div().font_weight(FontWeight::SEMIBOLD).child(PANELS[self.panel])))
-            .when_some(self.picker.as_ref(),|d,picker|{
-                if let Some(completion)=picker.completion.as_ref() {return d.child(caption("↑ ↓ Select · Enter or Tab to insert · Esc to close")).child(self.output_completion_view(picker,completion,cx));}
-                let (matches,page) = picker.results(&self.fields[51].read(cx).value());
-                let pages = matches.len().div_ceil(review::PAGE_SIZE);
-                let target = match picker.target {
-                    0..=3 => PANELS[picker.target].to_owned(),
-                    9 => "URL".to_owned(),
-                    47 => {
-                        let row = self.fields[47].read(cx).value();
-                        let (name, _) = request_view::row_parts(&row, self.panel == 1);
-                        let name = if name.len() == row.len() || name.trim().is_empty() { "New row" } else { name.trim() };
-                        format!("{} · {name}", PANELS[self.panel])
-                    }
-                    _ => format!("{} · Message",r.kind),
-                };
-                d.child(v_flex().w_full().flex_none().rounded_lg().border_1().border_color(palette.divider)
-                    .bg(palette.sidebar).p_2().gap_2()
-                    .child(line().gap_2().child(controls::icon("code").text_color(palette.accent))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Insert template tag"))
-                        .child(div().flex_1().min_w_0().text_right().truncate().text_xs().text_color(palette.secondary_text).child(target)))
-                    .child(field(51))
-                    .when(matches.is_empty(),|d|d.child(caption("No matches. Try another search or type an expression below.")))
-                    .when(!matches.is_empty(),|d|d.child(line().flex_wrap()
-                        .child(div().text_xs().text_color(palette.muted).child(format!("{} {}",matches.len(),if matches.len()==1 {"result"} else {"results"})))
-                        .child(div().flex_1())
-                        .child(caption("Enter selects first on page"))
-                        .when(page > 0,|d| d.child(self.button("Tag page",page-1,"Previous tags",false,cx)))
-                        .when(pages > 1,|d|d.child(div().text_xs().child(format!("{} / {pages}",page+1))))
-                        .when(page+1 < pages,|d|d.child(self.button("Tag page",page+1,"Next tags",false,cx)))))
-                    .child(v_flex().map(|pane| nested(pane, "tag-options")).w_full().max_h(rems(if narrow {4.} else {12.})).overflow_y_scroll()
-                        .children(matches.into_iter().skip(page * review::PAGE_SIZE).take(review::PAGE_SIZE)
-                        .enumerate().map(|(position,i)|self.button("Choose tag",i,picker.options[i].0.clone(),picker.chosen==Some(i),cx)
-                            .when(position==0,|row|row.child(div().text_color(palette.accent).child("↵"))))))
-                    .child(line().border_t_1().border_color(palette.divider).pt_2()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Expression"))
-                        .child(div().flex_1()).child(caption("Enter to insert")))
-                    .child(field(52))
-                    .when_some(picker.error.clone(),|d,error|d.child(div().text_xs().text_color(theme::method("DELETE",prefs.light)).child(error)))
-                    .child(caption("Example: user.id → {{ user.id }} · Legacy: {% request 'name' %}"))
-                    .child(line().flex_wrap().justify_end().child(key("Dismiss tags")).child(key("Insert expression"))))
-            })
             .when(self.panel==0,|d|d.child(line().group("body-tools").flex_wrap().px_2().min_h(rems(2.2)).flex_none().border_b_1().border_color(palette.divider).when(r.kind=="HTTP",|d|d.child(self.button("Mode",0,r.body_mode.to_uppercase(),drawer("Mode"),cx))).child(div().flex_1()).when(row_kind(0,r).is_none(),|d|d.child(tags(0,"Insert tag"))).when(r.kind=="HTTP" && !compact_body,|d|d.child(key("Attach"))).when(can_format_body && !compact_body,|d|d.child(key("Format body")))))
             .when(self.panel==2 && row_kind(self.panel,r).is_none(),|d|d.child(line().child(tags(2,"Insert tag"))))
             .when(self.panel==10,|d|d.child(div().text_xs().text_color(palette.accent).child(format!("{} · Session only · key=value per line",r.name))))
             .when(self.panel==10,|d|d.child(caption("Signing disables redirects.")))
-            .when(self.panel==3,|d|d.child(self.collection_auth_view(cx)).when(request_view&&self.auth_override_field().is_some(),|d|d.child(tags(3,"Insert tag"))))
+            .when(self.panel==3,|d|d.child(div().relative().child(self.collection_auth_view(cx)).children(self.completion_popup(3,completion_offset,cx))).when(request_view&&self.auth_override_field().is_some(),|d|d.child(tags(3,"Insert tag"))))
             .when(self.panel == 3 && self.auth_ui.oauth, |d| {
                 let implicit = matches!(self.grant, "Implicit" | "Implicit (fragment)");
                 d.child(
@@ -6437,21 +6694,11 @@ _=>div().size_full().child(v_flex().w_full()
                         .children(names.iter().enumerate().map(|(i,name)|self.button("Choose operation",i,name.clone(),name==selected.as_ref(),cx))))
                 }).child(field(37)).child(line().flex_wrap().child(key("Lint query")).child(key("Apply query"))).child(field(38)).when_some(self.visible_completions(cx), |d,names|d.child(v_flex().map(|pane| nested(pane, "graphql-completions")).max_h(px(100.)).overflow_y_scroll().items_start().children(names.iter().enumerate().map(|(i,name)|self.button("Choose completion",i,name.clone(),false,cx))))).child(line().border_t_1().border_color(palette.divider).pt_2().flex_wrap().child(caption("Schema tools")).child(key("Go to type")).child(key("Describe")).child(key("Complete")).child(key("Generate")).child(key("Use example"))).child(line().flex_wrap().child(div().flex_1().min_w_0().child(field(39))).child(key("Load schema")).child(key("Forget schema"))))
             .when(self.panel==8,|d|d
-                .child(v_flex().gap_1()
-                    .child(line().child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Request chaining")).child(key("Clear outputs").border_0().text_xs().bg(transparent_black())))
-                    .child(caption("Save a JSONPath, header or status as a variable. Use {{token}} in the next request."))
-                    .child(field(OUTPUTS_FIELD)))
                 .when_some(self.request_scripts.get(&r.id),|d,scripts|{
                 d.child(caption("IMPORTED SCRIPTS · select to review"))
                  .child(v_flex().map(|pane| nested(pane, "hook-picker")).max_h(px(120.)).overflow_y_scroll().items_start()
                     .children(scripts.iter().enumerate().map(|(i,entry)|self.button("Load hook",i,entry.0.clone(),self.test_pending==Some(i),cx))))
-            }).child(line().flex_wrap().border_t_1().border_color(palette.divider).pt_2()
-                .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Assertions"))
-                .child(self.button("Script examples",0,"Examples",drawer("Script examples"),cx).text_xs().border_0())
-                .child(self.button("Script help",0,"Help",drawer("Script help"),cx).text_xs().border_0())
-                .child(key("Run script").text_xs()).child(key("Run with response").text_xs()))
-                .child(caption("Run script uses no response. Run with response shares this request’s latest saved response in this environment. See Test Results."))
-                .when(drawer("Script help") || drawer("Script examples"), |d|d.child(self.script_guide(&palette,cx))))
+            }).child(self.assertion_controls(&palette, cx)))
             .when(self.panel == 2 && r.kind == "gRPC", |d| {
                 d.child(caption("Schema and policy · blank uses server reflection"))
                     .child(line().flex_wrap().child(key("Proto folder")).child(key("Include folder")).child(key("Clear sources")).child(key("List sources"))
@@ -6493,7 +6740,7 @@ _=>div().size_full().child(v_flex().w_full()
             &output[..output.floor_char_boundary(128 * 1024)]
         };
         let result = show_result.then(|| {
-            v_flex()
+            let pane = v_flex()
                 .map(|pane| self.accessibility.pane(pane, "result-pane", cx))
                 .overflow_y_scroll()
                 .min_h_0()
@@ -6564,180 +6811,183 @@ _=>div().size_full().child(v_flex().w_full()
                             .child(format!("Previous response · {method} · Request changed")),
                     )
                 })
-                .child(self.response_tabs(&palette, cx))
-                .when(
-                    self.ui.filter_applied
-                        && self.ui.response_tab.is_none()
-                        && !self.headers
-                        && self.formatted.is_some(),
-                    |d| {
-                        d.child(
-                            line()
-                                .px_2()
-                                .child(caption("Filtered view"))
-                                .child(self.button("Preview", 1, "Clear filter", false, cx)),
-                        )
-                    },
-                )
-                .when(
-                    self.review_items()
-                        .is_some_and(|items| items.len() > review::PAGE_SIZE),
-                    |d| d.child(line().child(key("Previous")).child(key("Next"))),
-                )
-                .when(
-                    drawer("Response options")
-                        && !tests_tab
-                        && !self.headers
-                        && matches!(self.ui.response_tab, None | Some("Raw")),
-                    |d| {
-                        d.when_some(
-                            self.response.as_ref().filter(|r| !r.network.is_empty()),
-                            |d, r| d.child(div().px_2().text_xs().child(r.network.clone())),
-                        )
-                        .child(
-                            line()
-                                .px_2()
-                                .flex_wrap()
-                                .child(div().flex_1().child(field(10)))
-                                .child(key("Format"))
-                                .when(
-                                    self.response.as_ref().is_some_and(|r| !r.sent.is_empty()),
-                                    |d| d.child(key("Sent")),
-                                )
-                                .when(!self.transcript, |d| d.child(key("Media"))),
-                        )
-                    },
-                )
-                .when(
-                    self.ui.active_tool != Some(Tool::Runner)
-                        && (self.page_info.is_some()
-                            || live
-                            || self
-                                .response
-                                .as_ref()
-                                .is_some_and(|r| response::mime(r).starts_with("audio/"))),
-                    |d| {
-                        d.child(
-                            line()
-                                .when_some(self.page_info, |d, (i, n)| {
-                                    d.child(div().text_xs().child(format!("Page {} of {n}", i + 1)))
-                                        .when(i > 0, |d| d.child(key("PDF back")))
-                                        .when(i + 1 < n, |d| d.child(key("PDF next")))
-                                })
-                                .when(
-                                    self.response
-                                        .as_ref()
-                                        .is_some_and(|r| response::mime(r).starts_with("audio/")),
-                                    |d| {
-                                        d.child(key(if self.player.is_some() {
-                                            "Stop audio"
-                                        } else {
-                                            "Play audio"
-                                        }))
-                                    },
-                                )
-                                .when(live, |d| {
-                                    d.when(!self.follow_stream, |d| {
-                                        d.child(caption("Still receiving · auto-scroll paused"))
-                                    })
-                                    .child(key(
-                                        if self.follow_stream {
-                                            "Pause view"
-                                        } else {
-                                            "Follow"
-                                        },
-                                    ))
-                                }),
-                        )
-                    },
-                )
-                .when(drawer("Download"), |d| {
-                    d.child(caption(
-                        "Save file keeps the original bytes. Save view uses the displayed text.",
-                    ))
+                .child(self.response_tabs(&palette, cx));
+            if variables_tab {
+                return pane.child(self.response_variables_view(
+                    field(OUTPUTS_FIELD),
+                    &palette,
+                    cx,
+                ));
+            }
+            pane.when(tests_tab && request_view, |d| {
+                d.child(self.test_actions(&palette, cx))
+            })
+            .children(self.response_pager(&palette, cx))
+            .when(
+                self.ui.filter_applied
+                    && self.ui.response_tab.is_none()
+                    && !self.headers
+                    && self.formatted.is_some(),
+                |d| {
+                    d.child(
+                        line()
+                            .px_2()
+                            .child(caption("Filtered view"))
+                            .child(self.button("Preview", 1, "Clear filter", false, cx)),
+                    )
+                },
+            )
+            .when(
+                self.review_items()
+                    .is_some_and(|items| items.len() > review::PAGE_SIZE),
+                |d| d.child(line().child(key("Previous")).child(key("Next"))),
+            )
+            .when(
+                drawer("Response options")
+                    && self.visible_response().is_none_or(|r| r.large.is_none())
+                    && !tests_tab
+                    && !self.headers
+                    && matches!(self.ui.response_tab, None | Some("Raw")),
+                |d| {
+                    d.when_some(
+                        self.response.as_ref().filter(|r| !r.network.is_empty()),
+                        |d, r| d.child(div().px_2().text_xs().child(r.network.clone())),
+                    )
                     .child(
                         line()
                             .px_2()
                             .flex_wrap()
-                            .child(div().min_w(px(94.)).flex_1().child(field(11)))
-                            .child(key("Browse"))
-                            .child(key("Save file"))
+                            .child(div().flex_1().child(field(10)))
+                            .child(key("Format"))
                             .when(
-                                self.ui.active_tool != Some(Tool::Runner)
-                                    && !self.headers
-                                    && self.formatted.is_some(),
-                                |d| d.child(key("Save view")),
-                            ),
+                                self.response.as_ref().is_some_and(|r| !r.sent.is_empty()),
+                                |d| d.child(key("Sent")),
+                            )
+                            .when(!self.transcript, |d| d.child(key("Media"))),
                     )
-                })
-                .when(preview.len() != output.len(), |d| {
+                },
+            )
+            .when(
+                self.ui.active_tool != Some(Tool::Runner)
+                    && (self.page_info.is_some()
+                        || live
+                        || self
+                            .response
+                            .as_ref()
+                            .is_some_and(|r| response::mime(r).starts_with("audio/"))),
+                |d| {
+                    d.child(
+                        line()
+                            .when_some(self.page_info, |d, (i, n)| {
+                                d.child(div().text_xs().child(format!("Page {} of {n}", i + 1)))
+                                    .when(i > 0, |d| d.child(key("PDF back")))
+                                    .when(i + 1 < n, |d| d.child(key("PDF next")))
+                            })
+                            .when(
+                                self.response
+                                    .as_ref()
+                                    .is_some_and(|r| response::mime(r).starts_with("audio/")),
+                                |d| {
+                                    d.child(key(if self.player.is_some() {
+                                        "Stop audio"
+                                    } else {
+                                        "Play audio"
+                                    }))
+                                },
+                            )
+                            .when(live, |d| {
+                                d.when(!self.follow_stream, |d| {
+                                    d.child(caption("Still receiving · auto-scroll paused"))
+                                })
+                                .child(key(
+                                    if self.follow_stream {
+                                        "Pause view"
+                                    } else {
+                                        "Follow"
+                                    },
+                                ))
+                            }),
+                    )
+                },
+            )
+            .when(
+                preview.len() != output.len() && self.paged_response().is_none(),
+                |d| {
                     d.child(caption(
                         "Preview limited to 128 KiB. Copy includes the full result.",
                     ))
-                })
-                .map(|d| {
-                    d.child(
-                        div()
-                            .id("response")
-                            .track_scroll(&self.response_scroll)
-                            .flex_1()
-                            .min_h(px(100.))
-                            .w_full()
-                            .overflow_scroll()
-                            .when_some(
-                                self.picture
-                                    .clone()
-                                    .filter(|_| self.ui.active_tool != Some(Tool::Runner)),
-                                |d, p| {
-                                    d.child(
-                                        img(p)
-                                            .w_full()
-                                            .h(px(if self.page_info.is_some() {
-                                                620.
-                                            } else {
-                                                230.
-                                            }))
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                },
-                            )
-                            .font_family("Consolas")
-                            .text_sm()
-                            .child(if let Some((_, syntax, editor)) = &self.response_editor {
-                                if self.headers && self.ui.response_tab != Some("Header text") {
-                                    self.header_list(editor, preview, &palette, cx)
-                                        .into_any_element()
-                                } else {
-                                    self.accessibility
-                                        .response(editor.read(cx).focus_handle(cx))
-                                        .capture_any_mouse_down(cx.listener(Self::pick_response))
-                                        .child(code_editor::view(
-                                            editor,
-                                            true,
-                                            syntax.numbered(),
-                                            editor_size,
-                                            cx,
-                                        ))
-                                        .into_any_element()
-                                }
-                            } else if self.response.is_none() {
-                                div()
-                                    .p_4()
-                                    .text_color(palette.muted)
-                                    .child("Send a request to inspect the response.")
+                },
+            )
+            .map(|d| {
+                d.child(
+                    div()
+                        .id("response")
+                        .track_scroll(&self.response_scroll)
+                        .flex_1()
+                        .min_h(px(100.))
+                        .w_full()
+                        .overflow_scroll()
+                        .when_some(
+                            self.picture
+                                .clone()
+                                .filter(|_| self.ui.active_tool != Some(Tool::Runner)),
+                            |d, p| {
+                                d.child(
+                                    img(p)
+                                        .w_full()
+                                        .h(px(if self.page_info.is_some() { 620. } else { 230. }))
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                            },
+                        )
+                        .font_family("Consolas")
+                        .text_sm()
+                        .child(if let Some((_, syntax, editor)) = &self.response_editor {
+                            if self.headers && self.ui.response_tab != Some("Header text") {
+                                self.header_list(editor, preview, &palette, cx)
                                     .into_any_element()
                             } else {
-                                div().child(preview.to_owned()).into_any_element()
-                            }),
-                    )
-                })
+                                self.accessibility
+                                    .response(editor.read(cx).focus_handle(cx))
+                                    .capture_any_mouse_down(cx.listener(Self::pick_response))
+                                    .child(code_editor::view(
+                                        editor,
+                                        true,
+                                        syntax.numbered(),
+                                        editor_size,
+                                        cx,
+                                    ))
+                                    .map(|d| self.output_hover(d, cx))
+                                    .id("output-hover-area")
+                                    .on_hover(cx.listener(|app, inside: &bool, _, cx| {
+                                        if !*inside && app.ui.output_hover.take().is_some() {
+                                            cx.notify()
+                                        }
+                                    }))
+                                    .into_any_element()
+                            }
+                        } else if self.response.is_none() {
+                            div()
+                                .p_4()
+                                .text_color(palette.muted)
+                                .child("Send a request to inspect the response.")
+                                .into_any_element()
+                        } else {
+                            div().child(preview.to_owned()).into_any_element()
+                        }),
+                )
+            })
         });
         let measured = self.split_bounds.clone();
         let divider = self
             .accessibility
             .divider(narrow, split)
             .id("workspace-divider")
-            .focus(|d| d.bg(palette.focus))
+            .when(!self.resizing, |d| {
+                d.opacity(0.)
+                    .hover(|d| d.opacity(1.))
+                    .focus(|d| d.opacity(1.))
+            })
             .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.modifiers.modified() {
                     return;
@@ -6758,12 +7008,10 @@ _=>div().size_full().child(v_flex().w_full()
             .justify_center()
             .child(
                 div()
-                    .bg(palette.divider)
-                    .when(narrow, |d| d.h(px(1.)).w_full())
-                    .when(!narrow, |d| d.w(px(1.)).h_full()),
+                    .bg(palette.accent)
+                    .when(narrow, |d| d.h(px(2.)).w_full())
+                    .when(!narrow, |d| d.w(px(2.)).h_full()),
             )
-            .when(self.resizing, |d| d.bg(palette.accent))
-            .hover(|d| d.bg(palette.accent))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, event: &MouseDownEvent, _, cx| {
@@ -6782,6 +7030,71 @@ _=>div().size_full().child(v_flex().w_full()
             .accessibility
             .finish(v_flex())
             .capture_key_down(cx.listener(|app, event: &KeyDownEvent, window, cx| {
+                if app.exit_prompt.is_some() {
+                    match event.keystroke.key.as_str() {
+                        "escape" => app.exit_action("Exit:cancel", window, cx),
+                        "tab" => app
+                            .accessibility
+                            .exit_tab(event.keystroke.modifiers.shift, window),
+                        "enter" | "space" => {
+                            if let Some(action) = app.accessibility.exit_command(window) {
+                                app.exit_action(action, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && matches!(app.ui.drawer, Some("Workspace:add" | "Workspace:actions"))
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    app.dispatch("Dismiss panel", 0, window, cx);
+                    return;
+                }
+                if app.clone_dialog_open() {
+                    if app.clone_keys(event, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
+                    return;
+                }
+                if !app.workspace_dialog_open()
+                    && let Some(action) = app.workspace_edit_key(&event.keystroke.key, window, cx)
+                {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    app.dispatch(action, app.collections.workspace_index, window, cx);
+                    return;
+                }
+                if app.workspace_dialog_open() {
+                    let key = event.keystroke.key.as_str();
+                    if key == "tab" && app.job.is_none() {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        app.accessibility
+                            .workspace_dialog_tab(event.keystroke.modifiers.shift, window);
+                        return;
+                    }
+                    if key == "escape"
+                        || (key == "enter" && app.workspace_input_focused(window, cx))
+                    {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        let action = if key == "enter" {
+                            "Workspace:create"
+                        } else if app.job.is_some() {
+                            "Cancel"
+                        } else {
+                            "Workspace:cancel"
+                        };
+                        app.dispatch(action, 0, window, cx);
+                    }
+                    return;
+                }
                 if app.ui.active_tool == Some(Tool::Manage)
                     && app.ui.manage_section == 2
                     && app.tree.popup.is_none()
@@ -6985,7 +7298,9 @@ _=>div().size_full().child(v_flex().w_full()
                         "Apply method"
                     }
                     "escape" if app.tree.popup.is_some() => "Dismiss panel",
-                    "escape" if app.ui.drawer.is_some() => "Dismiss panel",
+                    "escape" if app.ui.examples.is_some() || app.ui.drawer.is_some() => {
+                        "Dismiss panel"
+                    }
                     "escape" if app.picker.is_some() => "Dismiss tags",
                     "escape" if app.ui.response_expanded => "Expand response",
                     "escape"
@@ -7103,7 +7418,7 @@ _=>div().size_full().child(v_flex().w_full()
                     )
                     .child(
                         self.accessibility
-                            .status(&self.message)
+                            .status(self.exit_error.as_deref().unwrap_or(&self.message))
                             .id("status-detail")
                             .when(!self.message.is_empty(), |d| {
                                 let message = self.message.clone();
@@ -7119,7 +7434,8 @@ _=>div().size_full().child(v_flex().w_full()
                             .text_color(palette.secondary_text)
                             .when(
                                 self.run_confirmation().is_none()
-                                    && !self.message.starts_with("Local workspace  ·"),
+                                    && !self.message.starts_with("Local workspace  ·")
+                                    && (self.git_ui.dock.is_empty() || !self.git_ui.busy()),
                                 |d| d.child(self.message.clone()),
                             ),
                     )
@@ -7131,7 +7447,11 @@ _=>div().size_full().child(v_flex().w_full()
             .children(self.tab_menu(cx))
             .children(self.tree_overlay(&palette, window, cx))
             .children(self.git_dock(cx))
-            .children(self.dialog_layer(&palette, cx));
+            .children(self.examples_layer(&palette, window, cx))
+            .children(self.dialog_layer(&palette, cx))
+            .children(self.workspace_dialog(&palette, cx))
+            .children(self.clone_dialog(&palette, cx))
+            .children(self.exit_dialog(&palette, cx));
         workspace
     }
 }
@@ -7249,7 +7569,8 @@ fn main() {
                 window.on_window_should_close(cx, move |_, cx| {
                     handle
                         .update(cx, |app, cx| {
-                            if app.collections.saving {app.message="Finishing collection save…".into();cx.notify();return false}
+                            if app.exit_prompt.is_some() { return false; }
+                            if app.collections.saving {app.close_after_save=true;app.message="Finishing collection save…".into();cx.notify();return false}
                             if let Some(job) = &app.job {
                                 job.store(true, Ordering::Relaxed);
                                 app.message = "Cancelling work. Close again when it stops.".into();
@@ -7270,10 +7591,12 @@ fn main() {
                                 return false;
                             }
                             let current = fingerprint(&app.data);
-                            if current != app.saved && app.discard != Some(current) {
-                                app.discard = Some(current);
-                                app.message =
-                                    "Unsaved changes. Save or close again to discard.".into();
+                            if app.discard.take() != Some(current) && current != app.saved {
+                                app.exit_prompt = Some(current);
+                                app.collections.timer = None;
+                                app.ui.drawer = None;
+                                app.menu_open = false;
+                                app.tree.popup = None;
                                 cx.notify();
                                 return false;
                             }

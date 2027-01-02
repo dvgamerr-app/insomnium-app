@@ -339,9 +339,6 @@ impl Client {
             self.settings_editor.search = Some(search);
         }
         let query = self.settings_query(cx);
-        if self.ui.settings_section <= 1 || !query.is_empty() {
-            self.appearance_prepare(window, cx);
-        }
         if self.ui.settings_section == 5 || !query.is_empty() {
             self.storage_settings_prepare();
         }
@@ -774,7 +771,7 @@ impl Client {
                 .border_0()
                 .when(active, |b| b.bg(p.selected).text_color(p.accent))
                 .when(i == 2 && self.settings_pending(cx), |d| {
-                    d.child(div().ml_2().child("•"))
+                    d.child(div().ml_2().size(rems(0.375)).rounded_full().bg(p.accent))
                 })
         }))
     }
@@ -785,7 +782,7 @@ impl Client {
             .p_3()
             .gap_3()
             .child(
-                self.button("SettingsUI:back", 0, "←  Settings", false, cx)
+                self.button("SettingsUI:back", 0, "Settings", false, cx)
                     .border_0()
                     .justify_start()
                     .text_lg()
@@ -854,11 +851,13 @@ impl Client {
                 || search && settings(i).iter().any(|s| setting_matches(i, s, q))
             {
                 if search {
-                    body = body.child(title(match i {
-                        2 => "Network › HTTP",
-                        3 => "Network › TLS & Certificates",
-                        _ => "Network › Proxy",
-                    }));
+                    body = body.child(
+                        h_flex()
+                            .gap_2()
+                            .child(title("Network"))
+                            .child(controls::icon("chevron-right").text_color(palette.muted))
+                            .child(title(tab_name(i))),
+                    );
                 }
                 body = body.child(self.network_settings(i, q, &palette, cx));
                 found = true;
@@ -944,14 +943,11 @@ impl Client {
                         .child(self.button(
                             "SettingsUI:menu",
                             0,
-                            format!(
-                                "{}  ▾",
-                                if network {
-                                    "Network"
-                                } else {
-                                    SECTIONS[section]
-                                }
-                            ),
+                            if network {
+                                "Network"
+                            } else {
+                                SECTIONS[section]
+                            },
                             state.menu,
                             cx,
                         ))
@@ -1119,7 +1115,7 @@ impl Client {
                                             self.button(
                                                 "SettingsUI:reset",
                                                 section * 16 + i,
-                                                "↺",
+                                                "Reset",
                                                 false,
                                                 cx,
                                             )
@@ -1143,7 +1139,7 @@ impl Client {
                                     self.button(
                                         "SettingsUI:reset",
                                         section * 16 + i,
-                                        "↺",
+                                        "Reset",
                                         false,
                                         cx,
                                     )
@@ -1267,7 +1263,7 @@ impl Client {
                                                         self.button(
                                                             "SettingsUI:reset",
                                                             id,
-                                                            "↺",
+                                                            "Reset",
                                                             false,
                                                             cx,
                                                         )
@@ -1287,7 +1283,7 @@ impl Client {
                                             self.button(
                                                 "SettingsUI:remove-bypass",
                                                 index,
-                                                format!("{host}  ×"),
+                                                host.to_owned(),
                                                 false,
                                                 cx,
                                             )

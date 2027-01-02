@@ -66,6 +66,7 @@ pub(super) struct RequestResult {
 }
 #[derive(Default)]
 pub(super) struct Ui {
+    pub(super) output_hover: Option<Pixels>,
     pub(super) request_result: Option<RequestResult>,
     pub(super) reply_route: Option<request_view::ReplyRoute>,
     pub(super) tools: Vec<tabs::OpenTool>,
@@ -88,6 +89,9 @@ pub(super) struct Ui {
     pub(super) custom_method: Option<Entity<InputState>>,
     pub(super) import_section: usize,
     pub(super) script_topic: usize,
+    pub(super) script_help: Option<script_guide::HelpDrawer>,
+    pub(super) examples: Option<script_guide::Examples>,
+    pub(super) pending_tests: Option<Arc<AtomicBool>>,
     pub(super) test_result: Option<String>,
     pub(super) response_expanded: bool,
     pub(super) filter_applied: bool,
@@ -264,12 +268,50 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        if self.ui.script_help.is_some() && self.exit_prompt.is_none() {
+            match action {
+                "Script topic" => self.ui.script_topic = index,
+                "Script help" | "Dismiss panel" => self.close_script_help(cx),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self.clone_dialog_open() {
+            return self.clone_dialog_action(action, index, window, cx);
+        }
+        if self.workspace_dialog_open() {
+            if self.dialog {
+                return Ok(());
+            }
+            if action == "Cancel" && self.job.is_some() {
+                return self.act(action, index, window, cx);
+            }
+            if self.job.is_some() {
+                return Ok(());
+            }
+            if matches!(
+                action,
+                "Workspace:cancel"
+                    | "Workspace:new-options"
+                    | "Workspace:new-git"
+                    | "Workspace:create"
+                    | "Collection:browse"
+            ) {
+                return self.collection_action(action, index, window, cx);
+            }
+            return Ok(());
+        }
         if action.starts_with("Dock:")
             || action == "Workspace:connect"
             || (!self.git_ui.dock.is_empty()
                 && matches!(
                     action,
                     "Collection:account"
+                        | "Collection:options"
+                        | "Collection:switch-account"
+                        | "Collection:disconnect"
+                        | "Collection:github"
+                        | "Collection:gitlab"
                         | "Collection:another"
                         | "Collection:repository"
                         | "Collection:search"
@@ -318,42 +360,6 @@ impl Client {
         }
         if self.delete_prompt().is_some() && action != "Cancel" && self.confirm != Some(action) {
             return Err("Confirm or cancel the pending action.".into());
-        }
-        if self.ui.active_tool == Some(Tool::Environment)
-            && (matches!(
-                action,
-                "Choose env"
-                    | "Base environment"
-                    | "Use env"
-                    | "Remove env"
-                    | "Select"
-                    | "SelectTab"
-                    | "Switch request"
-                    | "Close tool"
-                    | "Close tab"
-                    | "Close request"
-                    | "Tab"
-                    | "Tool"
-                    | "Switch tool"
-                    | "Open collection"
-                    | "Auth setup"
-                    | "New"
-                    | "Runner"
-                    | "Settings"
-                    | "History panel"
-                    | "Console"
-                    | "Workspace:menu"
-                    | "Workspace:recent"
-                    | "Workspace:new"
-                    | "Workspace:open"
-                    | "Import / Spec"
-                    | "Git:toggle"
-                    | "Manage section"
-                    | "Jump"
-                    | "Collection:create"
-            ) || action.starts_with("Tree:"))
-        {
-            self.check_environment_draft()?;
         }
         if self.ui.drawer == Some("Search commands") && action != "Search commands" {
             self.palette_close(window);
@@ -486,6 +492,21 @@ impl Client {
         {
             return self.tab_action(action, index, window, cx);
         }
+        if matches!(action, "Workspace:add" | "Workspace:actions") {
+            self.menu_open = false;
+            self.ui.drawer = (self.ui.drawer != Some(action)
+                || self.collections.workspace_actions != index)
+                .then_some(action);
+            self.collections.workspace_actions = index;
+            return Ok(());
+        }
+        if matches!(self.ui.drawer, Some("Workspace:add" | "Workspace:actions")) {
+            self.ui.drawer = None;
+        }
+        if action == "Dismiss panel" && self.ui.examples.is_some() {
+            self.toggle_examples(window, cx);
+            return Ok(());
+        }
         if action == "Dismiss panel" {
             if self.ui.drawer == Some("Search commands") {
                 self.palette_close(window);
@@ -572,8 +593,8 @@ impl Client {
         match action {
             "Search commands" | "Send options" | "Request options" | "Import files"
             | "Protocol" | "Change type" | "Custom method" | "Apply method"
-            | "Response options" | "Download" | "Mode" | "Choose method" | "Script examples"
-            | "Script help" | "Script topic" => {
+            | "Response options" | "Mode" | "Choose method" | "Script examples" | "Script help"
+            | "Script sample" | "Script group" | "Script actions" => {
                 if !self.command_enabled(action, index) {
                     return Err(if self.dialog {
                         "Finish or cancel the Windows file dialog.".into()
@@ -583,7 +604,10 @@ impl Client {
                 }
                 match action {
                     "Search commands" => self.palette_open(window, cx),
-                    "Script topic" => self.ui.script_topic = index,
+                    "Script help" => self.open_script_help(window, cx),
+                    "Script examples" => self.toggle_examples(window, cx),
+                    "Script sample" => self.select_example(index, window, cx),
+                    "Script group" => self.fold_examples(index),
                     "Custom method" => {
                         if self.message == METHOD_ERROR {
                             self.message.clear();
@@ -728,6 +752,10 @@ impl Client {
         }
         if matches!(action, "Select" | "SelectTab") && self.data.selected == index {
             self.ensure_request_tab();
+            if action == "SelectTab" && matches!(active, Some(Tool::Workspace | Tool::Environment))
+            {
+                self.tree.reveal = true;
+            }
         }
         if action == "Git:toggle" && !self.git_ui.visible && active == Some(Tool::Sync) {
             return self.tab_action("Close tab", 0, window, cx);
@@ -768,11 +796,7 @@ impl Client {
             "Collection:create" => Some(Tool::Collections),
             "Collection:manage" | "Auth setup" => Some(Tool::Manage),
             "Collection:import" => Some(Tool::Import),
-            "Workspace:menu" | "Workspace:clone" | "Workspace:new"
-                if self.collections.page.is_some() =>
-            {
-                Some(Tool::Workspace)
-            }
+            "Workspace:menu" if self.collections.page.is_some() => Some(Tool::Workspace),
             "Env apply" if self.panel == 4 => Some(Tool::Environment),
             _ => None,
         } {
@@ -845,6 +869,7 @@ impl Client {
                 | "Header text"
                 | "Response cookies"
                 | "Test Results"
+                | "Response variables"
                 | "Timeline"
         ) {
             self.ui.drawer = None;
@@ -857,9 +882,8 @@ impl Client {
             self.ui.filter_applied = false;
         }
         match action {
-            "Response cookies" | "Timeline" | "Raw" | "Test Results" | "Header text" => {
-                self.ui.response_tab = Some(action)
-            }
+            "Response cookies" | "Timeline" | "Raw" | "Test Results" | "Response variables"
+            | "Header text" => self.ui.response_tab = Some(action),
             "Preview" | "Raw headers" | "Format" | "Media" | "Sent" | "History" | "Select"
             | "SelectTab" | "Close tab" | "New" | "Duplicate" | "Send" | "Send raw query" => {
                 self.ui.response_tab = None

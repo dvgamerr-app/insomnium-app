@@ -532,7 +532,11 @@ impl Client {
                         .py_2()
                         .shadow_md()
                         .bg(p.selected)
-                        .child(format!("✓  {msg}"))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(controls::icon("check"))
+                        .child(msg.clone())
                 });
         };
         let export = action.starts_with("Export");
@@ -678,7 +682,6 @@ impl Client {
         if self.job.is_some() || self.confirm.is_some() {
             return Err("Finish the active operation first".into());
         }
-        self.check_environment_draft()?;
         self.check_auth_switch(cx)?;
         let (collection, folder) = source.split_once('/').ok_or("Invalid group")?;
         let (to, to_folder) = target.split_once('/').ok_or("Invalid destination")?;

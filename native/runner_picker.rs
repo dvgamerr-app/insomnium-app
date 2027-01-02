@@ -100,15 +100,11 @@ impl Client {
                         } else {
                             format!("{} / {}", r.collection, r.folder)
                         };
-                        let grip = h_flex()
-                            .id(("runner-grip", index))
-                            .flex_none()
-                            .justify_center()
+                        let draggable = editable && items.len() > 1;
+                        let grip = controls::drag_grip(("runner-grip", index), &palette, draggable)
                             .size(rems(1.5))
-                            .text_color(palette.muted)
-                            .child("⠿")
-                            .when(editable && items.len() > 1, |grip| {
-                                grip.cursor_move().on_drag(
+                            .when(draggable, |grip| {
+                                grip.on_drag(
                                     RunnerDrag {
                                         index,
                                         name: r.name.clone(),
@@ -182,7 +178,7 @@ impl Client {
                                             index,
                                             format!(
                                                 "{} {}",
-                                                if checked { "☑" } else { "☐" },
+                                                if checked { "Checked" } else { "Unchecked" },
                                                 r.name
                                             ),
                                             checked,
@@ -221,16 +217,22 @@ impl Client {
                                         .child(if position == 0 {
                                             div().w(rems(2.)).into_any_element()
                                         } else {
-                                            self.button("Runner up", index, "↑", false, cx)
+                                            self.button("Runner up", index, "Move up", false, cx)
                                                 .w(rems(2.))
                                                 .into_any_element()
                                         })
                                         .child(if position + 1 == items.len() {
                                             div().w(rems(2.)).into_any_element()
                                         } else {
-                                            self.button("Runner down", index, "↓", false, cx)
-                                                .w(rems(2.))
-                                                .into_any_element()
+                                            self.button(
+                                                "Runner down",
+                                                index,
+                                                "Move down",
+                                                false,
+                                                cx,
+                                            )
+                                            .w(rems(2.))
+                                            .into_any_element()
                                         }),
                                 )
                             })

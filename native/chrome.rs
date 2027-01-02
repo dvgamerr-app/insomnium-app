@@ -29,7 +29,7 @@ fn divider(palette: &theme::Palette) -> Div {
         .bg(palette.divider)
 }
 
-fn popover_panel(palette: &theme::Palette) -> Div {
+pub(super) fn popover_panel(palette: &theme::Palette) -> Div {
     v_flex()
         .occlude()
         .rounded_lg()
@@ -45,15 +45,13 @@ fn brand_mark(palette: &theme::Palette) -> impl IntoElement {
     let lavender = rgb(0xb386ff);
     let circle = || div().absolute().size(rems(1.13)).rounded_full();
     let star = |x: f32, y: f32, size: f32| {
-        div()
+        controls::icon("star")
             .absolute()
             .left(rems(x))
             .top(rems(y))
             .text_size(rems(size))
             .line_height(relative(1.))
-            .font_family("Segoe UI Symbol")
             .text_color(lavender)
-            .child("✦")
     };
     div()
         .relative()
@@ -235,7 +233,7 @@ impl Client {
             .text_color(palette.text)
             .border_b_1()
             .border_color(palette.divider)
-            .pl(spacing)
+            .pl_1()
             .child(menu.group("brand"))
             .when(self.ui.active_tool != Some(navigation::Tool::Home), |d| {
                 d.child(div().px(spacing).child(divider(&palette)))
@@ -317,7 +315,13 @@ impl Client {
             "Insomnium menu"
         } else if matches!(
             drawer,
-            Some("Search commands" | "Workspace switch" | "Environment switch")
+            Some(
+                "Search commands"
+                    | "Workspace switch"
+                    | "Environment switch"
+                    | "Workspace:add"
+                    | "Workspace:actions"
+            )
         ) {
             "Dismiss panel"
         } else {
@@ -405,12 +409,36 @@ impl Client {
                         .overflow_y_scroll()
                         .children(self.collections.recent.iter().enumerate().map(
                             |(index, workspace)| {
-                                row(
+                                let duplicate =
+                                    self.collections.recent.iter().enumerate().any(|(i, w)| {
+                                        i != index && w.name.eq_ignore_ascii_case(&workspace.name)
+                                    });
+                                let entry = row(
                                     "Workspace:recent",
                                     index,
                                     workspace.name.clone().into(),
                                     index == 0,
-                                )
+                                );
+                                v_flex().flex_none().child(entry).when(duplicate, |d| {
+                                    let location = collection_ui::workspace_location(
+                                        workspace.root.as_deref(),
+                                    );
+                                    d.child(
+                                        div()
+                                            .id(("workspace-location", index))
+                                            .px_2()
+                                            .text_xs()
+                                            .text_color(palette.muted)
+                                            .truncate()
+                                            .child(location.clone())
+                                            .tooltip(move |window, cx| {
+                                                gpui_component::tooltip::Tooltip::new(
+                                                    location.clone(),
+                                                )
+                                                .build(window, cx)
+                                            }),
+                                    )
+                                })
                             },
                         )),
                 )

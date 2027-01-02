@@ -146,6 +146,20 @@ pub(super) fn sidebar_badge(label: &str) -> String {
 
 pub(super) fn icon(name: &str) -> Div {
     let glyph = match name {
+        "home" => "\u{e80f}",
+        "back" => "\u{e72b}",
+        "refresh" => "\u{e72c}",
+        "minus" => "\u{e738}",
+        "checkbox" => "\u{e739}",
+        "checked" => "\u{e73a}",
+        "up" => "\u{e74a}",
+        "down" => "\u{e74b}",
+        "enter" => "\u{e751}",
+        "undo" => "\u{e7a7}",
+        "warning" => "\u{e7ba}",
+        "star" => "\u{e735}",
+        "lock" => "\u{e72e}",
+        "chevron-left" => "\u{e76b}",
         "layers" => "\u{e81e}",
         "chevron-down" => "\u{e70d}",
         "chevron-right" => "\u{e76c}",
@@ -189,6 +203,38 @@ pub(super) fn icon(name: &str) -> Div {
         .text_size(rems(0.875))
         .line_height(relative(1.))
         .child(glyph)
+}
+
+pub(super) fn drag_grip(
+    id: (&'static str, usize),
+    palette: &theme::Palette,
+    enabled: bool,
+) -> Stateful<Div> {
+    let highlight = palette.text;
+    let gap = rems(0.14);
+    let dots = (0..3).map(|_| {
+        h_flex().gap(gap).children((0..2).map(|_| {
+            div()
+                .size(rems(0.17))
+                .rounded_full()
+                .bg(palette.muted)
+                .when(enabled, |dot| {
+                    dot.group_hover("drag-grip", move |s| s.bg(highlight))
+                })
+        }))
+    });
+    v_flex()
+        .id(id)
+        .group("drag-grip")
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(gap)
+        .children(dots)
+        .when(enabled, |grip| {
+            grip.cursor_move()
+                .tooltip(|window, cx| Tooltip::new("Drag to reorder").build(window, cx))
+        })
 }
 
 fn gitlab_icon() -> impl IntoElement {
@@ -254,6 +300,47 @@ fn branch_icon(color: Rgba) -> impl IntoElement {
 }
 
 impl Client {
+    pub(super) fn request_rename_input(
+        &self,
+        action: &str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let (source, input) = self.ui.renaming.as_ref()?;
+        let target = self
+            .tree
+            .rename_id
+            .as_ref()
+            .map_or(index == self.data.selected, |id| {
+                self.data.requests.get(index).is_some_and(|r| &r.id == id)
+            });
+        (*source == action && target).then(|| self.rename_input(6, input, cx))
+    }
+
+    pub(super) fn rename_input(
+        &self,
+        field: usize,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let button = |action, label: &'static str| {
+            self.button(action, 0, label, false, cx)
+                .min_w_0()
+                .size(rems(1.4))
+                .px_0()
+                .rounded_sm()
+        };
+        let actions = h_flex()
+            .flex_none()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(button("Tree:apply", "Apply"))
+            .child(button("Tree:cancel", "Cancel"));
+        self.accessibility
+            .field(field, input.read(cx).focus_handle(cx), "")
+            .min_w_0()
+            .child(Input::new(input).h(rems(1.75)).py_0().suffix(actions))
+    }
+
     pub(super) fn button(
         &self,
         action: &'static str,
@@ -262,39 +349,20 @@ impl Client {
         active: bool,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        if let Some((source, input)) = &self.ui.renaming
-            && action == *source
-            && self
-                .tree
-                .rename_id
-                .as_ref()
-                .map_or(i == self.data.selected, |id| {
-                    self.data.requests.get(i).is_some_and(|r| &r.id == id)
-                })
-        {
-            return div()
-                .id("rename-request")
-                .min_w_0()
-                .when(action == "SelectTab", |d| d.w(rems(11.)).pl_1())
-                .child(
-                    self.accessibility
-                        .field(6, input.read(cx).focus_handle(cx), "")
-                        .child(Input::new(input).appearance(false).px_2().h(rems(1.75))),
-                );
-        }
         let label = label.into();
-        let enabled = self.command_enabled(action, i);
+        let enabled = if self.clone_dialog_open() && self.exit_prompt.is_none() {
+            self.clone_command_enabled(action, cx)
+        } else {
+            self.command_enabled(action, i)
+                && (!matches!(action, "Run script" | "Run with response")
+                    || !self.fields[26].read(cx).value().trim().is_empty())
+        };
         let access_name = match action {
             "Editor font −" | "Editor font +" => Some(action.into()),
-            "History" => self.data.history.get(i).map(|entry| {
-                format!(
-                    "History · {label} · {} · {} · {} ms{}",
-                    entry.context_label(),
-                    entry.recorded_label(),
-                    entry.response.elapsed_ms,
-                    if active { " · Selected" } else { "" }
-                )
-            }),
+            "History" => Some(format!(
+                "History · {label}{}",
+                if active { " · Selected" } else { "" }
+            )),
             "Row:menu" => self
                 .data
                 .requests
@@ -310,7 +378,7 @@ impl Client {
             {
                 Some(format!(
                     "Dock:open · {} · {label}",
-                    self.git_ui.sync_label()
+                    self.git_ui.sync_status().1
                 ))
             }
             "Git:diff" | "Dock:diff" => self
@@ -338,8 +406,22 @@ impl Client {
             self.accessibility
                 .button(action, i, label.clone(), enabled, cx)
         };
+        let collection_tab = action == "Tool" && self.ui.tools[i].tool == Tool::Manage;
         let click = cx.listener(move |app, event: &ClickEvent, window, cx| {
-            if matches!(action, "Select" | "SelectTab")
+            if matches!(app.ui.drawer, Some("Workspace:add" | "Workspace:actions")) {
+                cx.stop_propagation();
+            }
+            if app.clone_dialog_open() {
+                cx.stop_propagation();
+                app.dispatch(action, i, window, cx);
+                if action == "Collection:repository" && event.click_count() == 2 {
+                    app.dispatch("Clone:submit", 0, window, cx);
+                }
+                return;
+            }
+            if collection_tab && event.click_count() == 2 && app.tool_index() == Some(i) {
+                app.dispatch("Manage:rename", 0, window, cx);
+            } else if matches!(action, "Select" | "SelectTab")
                 && i == app.data.selected
                 && app.request_visible()
                 && app.job.is_none()
@@ -364,26 +446,36 @@ impl Client {
         let close_tab = matches!(action, "Close request" | "Close tool");
         let strip_tab = close_tab || matches!(action, "SelectTab" | "Tool");
         let request_tab = strip_tab || action == "Runner";
-        let tab = matches!(
-            action,
-            "Tab"
-                | "Preview"
-                | "Raw"
-                | "Test Results"
-                | "Raw headers"
-                | "Response cookies"
-                | "Timeline"
-                | "Report view"
-                | "Manage section"
-                | "Settings section"
-                | "Import section"
-                | "Env section"
-        ) || request_tab;
+        let tab = (self.clone_dialog_open()
+            && matches!(
+                action,
+                "Collection:github" | "Collection:gitlab" | "Collection:url"
+            ))
+            || matches!(
+                action,
+                "Tab"
+                    | "Workspace:general"
+                    | "Workspace:git"
+                    | "Preview"
+                    | "Raw"
+                    | "Test Results"
+                    | "Response variables"
+                    | "Raw headers"
+                    | "Response cookies"
+                    | "Timeline"
+                    | "Report view"
+                    | "Manage section"
+                    | "Settings section"
+                    | "Import section"
+                    | "Env section"
+            )
+            || request_tab;
         let primary = matches!(
             action,
             "Send"
                 | "Apply method"
                 | "Insert expression"
+                | "Insert at cursor"
                 | "Env apply"
                 | "Import"
                 | "Import env"
@@ -399,11 +491,16 @@ impl Client {
                 | "Git:sync"
                 | "Git:account-save"
                 | "Git:resolve-sync"
+                | "Exit:save"
+                | "Clone:submit"
+                | "Clone:existing"
+                | "Workspace:create"
                 | "Collection:submit"
+                | "Collection:another"
         );
         let primary = matches!(
             action,
-            "Dock:init" | "Dock:connect" | "Dock:check" | "Dock:commit"
+            "Dock:github" | "Dock:connect" | "Dock:check" | "Dock:commit"
         ) || primary
             || (action == "Run all" && i == 0)
             || (action == "Run + tests" && i == 1)
@@ -424,7 +521,6 @@ impl Client {
                     | "Choose method"
                     | "Choose protocol"
                     | "Body type"
-                    | "EnvUI:toggle"
                     | "Auth choice"
                     | "Auth type"
                     | "Switch tool"
@@ -488,7 +584,7 @@ impl Client {
                         .items_center()
                         .justify_center()
                         .text_color(rgb(if light { 0xffffff } else { 0x101116 }))
-                        .when(active, |d| d.child("✓")),
+                        .when(active, |d| d.child(icon("check"))),
                 )
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
         }
@@ -499,138 +595,93 @@ impl Client {
                     button.border_1().border_color(palette.divider)
                 })
                 .child(content)
-                .when(!active, |button| {
-                    let hint = if action == "Search commands" {
-                        "Search commands (Ctrl+K)".into()
-                    } else {
-                        label.clone()
-                    };
-                    button.tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                .when(action == "Settings" && !active, |button| {
+                    button.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
                 });
         }
 
+        if action == "Edit tag" {
+            return wrapper
+                .size(rems(1.8))
+                .justify_center()
+                .text_color(palette.muted)
+                .child(icon("code"))
+                .tooltip(|window, cx| {
+                    Tooltip::new("Edit expression before inserting").build(window, cx)
+                });
+        }
         if action == "Choose tag"
-            && let Some(picker) = self.picker.as_ref().filter(|p| p.completion.is_none())
+            && let Some(picker) = self.picker.as_ref()
         {
             let expression = &picker.options[i].1;
-            let (name, source) = if let Some(response) = label.strip_prefix("Response · ") {
+            let (name, source) = if let Some(parts) = label.split_once(" · Output · ") {
+                parts
+            } else if let Some(response) = label.strip_prefix("Response · ") {
                 (response, "Response")
             } else if let Some(field) = label.strip_prefix("Request · ") {
                 (field, "Request")
             } else {
                 label.rsplit_once(" · ").unwrap_or((expression, "Built-in"))
             };
-            let detail = label.clone();
             return wrapper
                 .w_full()
                 .h(rems(2.))
                 .px_2()
                 .gap_2()
-                .when(active, |d| {
-                    d.child(div().text_color(palette.accent).child("✓"))
+                .when(picker.completion.is_some(), |d| d.flex_none().text_sm())
+                .when(active && picker.completion.is_none(), |d| {
+                    d.child(div().text_color(palette.accent).child(icon("check")))
                 })
                 .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
                 .child(
                     div()
                         .text_xs()
                         .text_color(palette.secondary_text)
+                        .max_w(rems(13.))
+                        .truncate()
                         .child(source.to_owned()),
-                )
-                .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx));
+                );
         }
 
         if action == "Switch request" {
             let r = &self.data.requests[i];
-            return wrapper
-                .w_full()
-                .px_2()
-                .py_1()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .child(format!("{}  {}", r.request_badge(), r.name)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .truncate()
-                                .child(Workspace::scope(r)),
-                        ),
-                )
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
+            return wrapper.w_full().px_2().py_1().child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .child(format!("{}  {}", r.request_badge(), r.name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .truncate()
+                            .child(Workspace::scope(r)),
+                    ),
+            );
         }
 
+        if action == "History group" {
+            return wrapper
+                .w_full()
+                .flex_none()
+                .gap_2()
+                .px_2()
+                .h(rems(1.9))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.secondary_text);
+        }
         if action == "History" {
-            let entry = &self.data.history[i];
             return wrapper
                 .w_full()
                 .min_w_0()
                 .flex_none()
-                .p_2()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::method(
-                                            entry.request.request_badge(),
-                                            light,
-                                        ))
-                                        .child(sidebar_badge(entry.request.request_badge())),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(entry.request.name.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(palette.muted)
-                                .child(entry.context_label()),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .text_xs()
-                                .child(
-                                    div().text_color(palette.secondary_text).child(
-                                        entry
-                                            .response
-                                            .status
-                                            .split_whitespace()
-                                            .next()
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_color(palette.muted)
-                                        .child(entry.recorded_label()),
-                                )
-                                .child(format!("{} ms", entry.response.elapsed_ms)),
-                        ),
-                )
+                .px_2()
+                .py_1()
                 .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx));
         }
         if sidebar_row {
@@ -640,7 +691,7 @@ impl Client {
                 content = content.child(
                     div()
                         .flex_none()
-                        .w(rems(2.3))
+                        .w(rems(2.15))
                         .font_family("Consolas")
                         .truncate()
                         .text_xs()
@@ -648,6 +699,9 @@ impl Client {
                         .text_color(theme::method(request.request_badge(), light))
                         .child(sidebar_badge(request.request_badge())),
                 );
+                if request.pinned {
+                    content = content.child(icon("pin").text_color(palette.muted));
+                }
                 // Let GPUI remeasure the label after flex assigns the remaining width.
                 content = content.child(
                     div()
@@ -656,11 +710,7 @@ impl Client {
                         .whitespace_normal()
                         .line_clamp(1)
                         .text_overflow(gpui::TextOverflow::Truncate("...".into()))
-                        .child(if request.pinned {
-                            format!("★ {}", request.name)
-                        } else {
-                            request.name.clone()
-                        }),
+                        .child(request.name.clone()),
                 );
                 if let Some(code) = self.sidebar_status(i, cx).and_then(|status| {
                     status.split_ascii_whitespace().next().filter(|token| {
@@ -681,26 +731,12 @@ impl Client {
                             .child(code.to_owned()),
                     );
                 }
-                let hint = format!(
-                    "{} · {}{}",
-                    request.name,
-                    request.kind,
-                    if request.uses_http_method() {
-                        format!(" {}", request.method)
-                    } else {
-                        String::new()
-                    }
-                );
-                return wrapper
-                    .h_full()
-                    .w_full()
-                    .child(content)
-                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
             } else {
                 let (arrow, name) = label.split_once(' ').unwrap_or(("", label.as_ref()));
                 content = content
+                    .gap_3()
                     .child(
-                        icon(if arrow == "▸" {
+                        icon(if arrow == "Collapsed" {
                             "chevron-right"
                         } else {
                             "chevron-down"
@@ -732,6 +768,28 @@ impl Client {
         }
 
         let icon_name = match action {
+            "EnvUI:new" if self.env_editor.create => Some("close"),
+            "Workspace:add" | "EnvUI:new" => Some("plus"),
+            "Workspace:actions" | "Script actions" => Some("more"),
+            "Insert example" => Some("plus"),
+            "Copy output" => Some("copy"),
+            "Remove output" => Some("close"),
+            "Script examples" if i == 1 => Some("close"),
+            "Collection:options" if self.clone_dialog_open() => None,
+            "Workspace:cancel" | "Clone:cancel" if i == 1 => Some("close"),
+            "Tree:add" | "Collection:menu" | "Editor font +" | "Zoom +" => Some("plus"),
+            "Editor font −" | "Zoom −" => Some("minus"),
+            "Runner rounds" | "Runner vus" => Some(if i == 0 { "minus" } else { "plus" }),
+            "Collection:tools" | "Var:menu" | "Collection:options" => Some("more"),
+            "Tab list" | "Dock:commit-options" => Some("chevron-down"),
+            "Runner up" => Some("up"),
+            "Runner down" => Some("down"),
+            "SettingsUI:reset" => Some("undo"),
+            "Dock:back" => Some("back"),
+            "Dock:refresh" => Some("refresh"),
+            "Dock:settings" => Some("settings"),
+            "Dock:close" | "Git:toggle" if label.as_ref() == "Close" => Some("close"),
+            "Git:close-diff" if i == 0 => Some("close"),
             "Manage:menu" | "Row:menu" | "More" | "Request options" => Some("more"),
             "New" if i == 1 => Some("plus"),
             "Pick tag" if matches!(i, 0..=2 | 9 | 47) => Some("code"),
@@ -757,6 +815,35 @@ impl Client {
             _ => None,
         };
         let prompt = match action {
+            "Tree:add" => "Add to collection",
+            "Collection:menu" => "Add collection",
+            "Workspace:add" => "Add workspace",
+            "Workspace:actions" => "Workspace actions",
+            "Script actions" => "More script actions",
+            "Script examples" if i == 1 => "Close examples",
+            "Insert example" => "Insert at cursor",
+            "Workspace:cancel" | "Clone:cancel" => "Close",
+            "EnvUI:new" if self.env_editor.create => "Cancel new environment",
+            "EnvUI:new" => "New environment",
+            "Collection:tools" => "Collection actions",
+            "Var:menu" => "Variable actions",
+            "Collection:options" if !self.git_ui.dock.is_empty() => "Account options",
+            "Collection:options" => "Account and folder options",
+            "Tab list" => "Show open tabs",
+            "Editor font +" => "Increase editor font size",
+            "Editor font −" => "Decrease editor font size",
+            "Zoom +" => "Zoom in",
+            "Zoom −" => "Zoom out",
+            "Runner rounds" | "Runner vus" if i == 0 => "Decrease",
+            "Runner rounds" | "Runner vus" => "Increase",
+            "Runner up" => "Move up",
+            "Runner down" => "Move down",
+            "SettingsUI:reset" => "Reset to default",
+            "Git:toggle" | "Git:close-diff" | "Dock:close" => "Close",
+            "Dock:settings" => "Workspace Git settings",
+            "Dock:refresh" => "Refresh Git status",
+            "Dock:back" => "Back to Git setup",
+            "Dock:commit-options" => "More save options",
             "Copy" if label.as_ref() == "Copy Base64" => "Copy response as Base64",
             "Copy" if self.headers => "Copy all response headers",
             "Copy" if self.ui.response_tab == Some("Timeline") => "Copy timeline",
@@ -768,6 +855,9 @@ impl Client {
             "Expand response" => "Expand response",
             "Download" => "Save response to file",
             "Timeline" => "View request timings",
+            "Copy" if self.paged_response().is_some_and(|r| r.large.is_some()) => {
+                "Copy current page"
+            }
             "Copy" => "Copy response body",
             "Pick tag" => "Insert template tag",
             "Attach" if http::editor_mode(self.data.editor_request()) == "multipart" => {
@@ -787,24 +877,41 @@ impl Client {
             _ => action,
         };
         let display: SharedString = match (action, label.as_ref()) {
+            ("Git:changes" | "Git:team" | "Git:recent" | "Cookie:fold" | "Runner toggle", text) => {
+                text.split_once(' ')
+                    .map_or(text, |(_, name)| name)
+                    .to_owned()
+                    .into()
+            }
             ("EOF", _) => "Close input (EOF)".into(),
             ("Dismiss tags", _) => "Cancel".into(),
             ("Insert expression", _) => "Insert tag".into(),
             ("Tag page", "Previous tags") => "Previous".into(),
             ("Tag page", _) => "Next".into(),
-            ("Git:branches", text) => text.trim_start_matches("⑂ ").to_owned().into(),
-            ("Git:toggle", "Close") => "×".into(),
-            ("EnvUI:toggle", "Enabled") => "☑".into(),
-            ("EnvUI:toggle", _) => "☐".into(),
-            ("EnvUI:remove-row", _) => "Delete".into(),
-            ("EnvUI:confirm-delete", _) => "Confirm delete".into(),
             ("Response cookies", _) => "Cookies".into(),
             ("Format body", _) => "Format".into(),
             _ => label.clone(),
         };
         let prefix = match action {
+            "Home" | "SettingsUI:back" => Some("back"),
+            "Git:close-diff" if i == 1 => Some("back"),
+            "Protocol" if i == 1 => Some("chevron-left"),
+            "Runner toggle" | "Git:check" => Some(if active { "checked" } else { "checkbox" }),
+            "Git:changes" | "Git:team" | "Git:recent" | "Cookie:fold" => {
+                Some(if label.starts_with("Collapsed ") {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                })
+            }
             "Dock:url" => Some("link"),
             "Send" => Some("send"),
+            "Workspace:new-options" => Some(if active {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            }),
+            "Workspace:new-git" => Some(if active { "checked" } else { "checkbox" }),
             "Workspace:new" => Some("plus"),
             "Workspace:open" => Some("folder"),
             "Workspace:recent" => Some("layers"),
@@ -826,7 +933,7 @@ impl Client {
                         | "Pin"
                         | "Body type"
                 ),
-            |row| row.child(div().text_color(palette.accent).child("✓")),
+            |row| row.child(div().text_color(palette.accent).child(icon("check"))),
         );
         if matches!(
             action,
@@ -836,17 +943,17 @@ impl Client {
                 div()
                     .w(rems(0.8))
                     .text_color(palette.accent)
-                    .child(if active { "✓" } else { "" }),
+                    .when(active, |d| d.child(icon("check"))),
             );
         }
-        if action == "Dock:github" {
+        if action == "Collection:github" {
             content = content.child(
                 gpui::svg()
                     .path("icons/github.svg")
                     .size(rems(1.))
                     .text_color(palette.text),
             );
-        } else if action == "Dock:gitlab" {
+        } else if matches!(action, "Dock:gitlab" | "Collection:gitlab") {
             content = content.child(gitlab_icon());
         }
         if let Some(name) = icon_name {
@@ -860,6 +967,9 @@ impl Client {
             }
             if let Some(name) = prefix {
                 content = content.child(icon(name));
+            }
+            if collection_tab {
+                content = content.child(icon("folder"));
             }
             if action == "SelectTab" {
                 let method = self.data.requests[i].request_badge();
@@ -922,13 +1032,24 @@ impl Client {
                         }),
                 );
             }
+            if action == "SettingsUI:remove-bypass" {
+                content = content.child(icon("close"));
+            }
             if (action == "Protocol" && i == 0)
-                || matches!(action, "Mode" | "Auth types" | "Auth mode")
+                || matches!(
+                    action,
+                    "Mode" | "Auth types" | "Auth mode" | "SettingsUI:menu" | "Git:branches"
+                )
             {
                 content = content.child(icon("chevron-down").text_color(palette.muted));
             }
-            if label.as_ref() == "Headers" && matches!(action, "Tab" | "Raw headers") {
-                let count = if action == "Tab" {
+            if action == "Response variables"
+                || (label.as_ref() == "Headers" && matches!(action, "Tab" | "Raw headers"))
+            {
+                let count = if action == "Response variables" {
+                    runner::chain::mappings(&self.fields[OUTPUTS_FIELD].read(cx).value())
+                        .map_or(0, |rows| rows.len())
+                } else if action == "Tab" {
                     self.fields[1]
                         .read(cx)
                         .value()
@@ -1060,9 +1181,6 @@ impl Client {
                         })
                         .build(window, cx)
                 })
-            })
-            .when(strip_tab && !close_tab, |button| {
-                button.tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
             })
             .child(content)
     }

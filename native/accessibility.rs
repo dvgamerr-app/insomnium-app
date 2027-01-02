@@ -17,7 +17,7 @@ const STATUS: NodeId = NodeId(92);
 const AUTH_STATUS: NodeId = NodeId(93);
 const REQUEST_URL: NodeId = NodeId(10);
 const RESPONSE: NodeId = NodeId(90);
-const FIELDS: [&str; 71] = [
+const FIELDS: [&str; 73] = [
     "Request body",
     "Request headers",
     "Query parameters",
@@ -29,7 +29,7 @@ const FIELDS: [&str; 71] = [
     "HTTP method",
     "Request URL",
     "Response filter",
-    "Response file",
+    "Response page",
     "Collection folder",
     "Network",
     "Token endpoint",
@@ -89,6 +89,8 @@ const FIELDS: [&str; 71] = [
     "Variable name",
     "Collection origin",
     "Collection token",
+    "Search history",
+    "Search examples",
 ];
 
 struct Snapshot {
@@ -299,6 +301,102 @@ impl Accessibility {
             handle.focus(window);
         }
     }
+    pub(super) fn exit_command(&self, window: &Window) -> Option<&'static str> {
+        self.frame
+            .borrow()
+            .rendered
+            .values()
+            .find(|c| c.focus.is_focused(window))?
+            .command
+            .map(|(action, _)| action)
+    }
+
+    pub(super) fn exit_tab(&self, reverse: bool, window: &mut Window) {
+        let frame = self.frame.borrow();
+        let order = ["Exit:cancel", "Exit:discard", "Exit:save"];
+        let control = |action| {
+            frame
+                .rendered
+                .values()
+                .find(|c| c.command == Some((action, 0)))
+        };
+        let i = order
+            .iter()
+            .position(|action| control(*action).is_some_and(|c| c.focus.is_focused(window)))
+            .unwrap_or(0);
+        if let Some(next) = control(order[(i + if reverse { 2 } else { 1 }) % order.len()]) {
+            next.focus.focus(window);
+        }
+    }
+
+    pub(super) fn clone_tab(&self, reverse: bool, window: &mut Window) {
+        let frame = self.frame.borrow();
+        let mut controls = frame
+            .nodes
+            .iter()
+            .filter_map(|(id, _)| frame.rendered.get(id))
+            .filter(|c| match c.command {
+                Some((action, _)) => {
+                    action.starts_with("Clone:")
+                        || action.starts_with("Collection:")
+                        || action == "Cancel"
+                }
+                None => matches!(c.id, NodeId(13 | 26 | 62 | 63)),
+            })
+            .collect::<Vec<_>>();
+        if reverse {
+            controls.reverse();
+        }
+        if let Some(next) = controls
+            .iter()
+            .position(|c| c.focus.is_focused(window))
+            .and_then(|i| controls.get(i + 1))
+            .or_else(|| controls.first())
+        {
+            next.focus.focus(window);
+        }
+    }
+
+    pub(super) fn focus_repository(&self, index: usize, window: &mut Window) {
+        if let Some(row) = self
+            .frame
+            .borrow()
+            .rendered
+            .values()
+            .find(|c| c.command == Some(("Collection:repository", index)))
+        {
+            row.focus.focus(window);
+        }
+    }
+
+    pub(super) fn workspace_dialog_tab(&self, reverse: bool, window: &mut Window) {
+        let frame = self.frame.borrow();
+        let order = |control: &Control| match control.command {
+            Some(("Workspace:cancel", 1)) => 0,
+            None if control.id == NodeId(65) => 1,
+            Some(("Workspace:new-options", _)) => 2,
+            None if control.id == NodeId(13) => 3,
+            Some(("Collection:browse", _)) => 4,
+            Some(("Workspace:new-git", _)) => 5,
+            Some(("Workspace:cancel", 0)) => 6,
+            Some(("Workspace:create", _)) => 7,
+            _ => 8,
+        };
+        let mut controls: Vec<_> = frame.rendered.values().filter(|c| order(c) < 8).collect();
+        controls.sort_by_key(|c| order(c));
+        if reverse {
+            controls.reverse();
+        }
+        if let Some(next) = controls
+            .iter()
+            .position(|c| c.focus.is_focused(window))
+            .and_then(|i| controls.get(i + 1))
+            .or_else(|| controls.first())
+        {
+            next.focus.focus(window);
+        }
+    }
+
     pub fn focus_menu(&self, window: &mut Window) {
         let focus = self
             .frame
@@ -361,7 +459,13 @@ impl Accessibility {
                 if let Some(cancel) = state
                     .rendered
                     .values()
-                    .find(|c| c.command == Some(("Cancel", 2)))
+                    .find(|c| c.command == Some(("Exit:cancel", 0)))
+                    .or_else(|| {
+                        state
+                            .rendered
+                            .values()
+                            .find(|c| c.command == Some(("Cancel", 2)))
+                    })
                 {
                     let focus = cancel.focus.clone();
                     window.defer(cx, move |window, _| focus.focus(window));
@@ -823,6 +927,7 @@ impl Accessibility {
                 | "Rules"
                 | "Toggle display import"
                 | "Filter collection"
+                | "History group"
                 | "History scope"
                 | "Clear history"
         );
@@ -873,20 +978,20 @@ impl Accessibility {
         }
         let strip = matches!(
             action,
-            "SelectTab"
-                | "Tool"
-                | "Close request"
-                | "Close tool"
-                | "Select"
-                | "Fold"
-                | "Tree:add"
-                | "Collection:tools"
+            "SelectTab" | "Tool" | "Close request" | "Close tool"
+        );
+        let tree = matches!(
+            action,
+            "Select" | "Fold" | "Tree:add" | "Collection:tools" | "Row:menu"
         );
         let highlight = cx.theme().list_active;
         let accent = cx.theme().caret;
         wrapper
             .track_focus(&control.focus)
             .focus(move |s| {
+                if tree {
+                    return s.text_color(accent);
+                }
                 let s = s.border_1().border_color(accent);
                 if strip {
                     s.text_color(accent)
@@ -904,8 +1009,18 @@ impl Accessibility {
                     && app.job.is_none()
                     && !app.dialog
                     && app.picker.is_none()
-                    && matches!(action, "Select" | "Fold" | "SelectTab")
+                    && (matches!(action, "Select" | "Fold" | "SelectTab")
+                        || (action == "Tool"
+                            && k.key == "f2"
+                            && app.ui.active_tool == Some(super::Tool::Manage)
+                            && app.tool_index() == Some(index)))
                 {
+                    if action == "Tool" {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        app.dispatch("Manage:rename", 0, window, cx);
+                        return;
+                    }
                     let i = index;
                     let key = k.key.as_str();
                     let mods = k.modifiers;

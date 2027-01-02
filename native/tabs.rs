@@ -16,7 +16,10 @@ pub(super) struct OpenTool {
 impl OpenTool {
     pub fn label(&self) -> &str {
         if self.tool == Tool::Manage {
-            &self.name
+            self.scope
+                .as_deref()
+                .unwrap_or(&self.name)
+                .trim_end_matches('/')
         } else {
             self.tool.title()
         }
@@ -278,6 +281,7 @@ impl Client {
         self.ui.tools.remove(index);
         if t.tool == Tool::Environment {
             self.ui.environment_collection = None;
+            self.clear_environment_preview();
         }
         if t.tool == Tool::Workspace {
             self.forget_workspace_draft();
@@ -348,6 +352,22 @@ impl Client {
                 .flatten()
         });
         let tab = |action, close, i, title: &str, on| {
+            let unsaved = action == "SelectTab" && self.request_unsaved(i);
+            let input = if action == "Tool" {
+                (on && self.ui.active_tool == Some(Tool::Manage)
+                    && self.tree.header_edit
+                    && self
+                        .tree
+                        .edit
+                        .as_ref()
+                        .is_some_and(|(_, path)| path == &self.edited_scope))
+                .then(|| self.rename_input(31, &self.fields[31], cx))
+            } else {
+                self.request_rename_input(action, i, cx)
+            };
+            if let Some(input) = input {
+                return h_flex().flex_none().w(rems(13.)).px_1().child(input);
+            }
             let hover = palette.hover;
             let text = palette.text;
             let close_hover = palette.selected;
@@ -371,20 +391,35 @@ impl Client {
                     )
                 })
                 .child(self.button(action, i, title.to_owned(), on, cx).pr_1())
+                .when(action == "SelectTab", |d| {
+                    d.child(div().w(rems(0.5)).flex_none().when(unsaved, |slot| {
+                        slot.child(div().size(rems(0.45)).rounded_full().bg(palette.accent))
+                    }))
+                })
                 .child(
-                    self.button(close, i, format!("Close {title}"), on, cx)
-                        .size(rems(1.55))
-                        .min_w_0()
-                        .mx_1()
-                        .px_0()
-                        .rounded_sm()
-                        .text_color(palette.secondary_text)
-                        .hover(move |style| style.bg(close_hover).text_color(text))
-                        .when(!on, |b| {
-                            b.opacity(0.)
-                                .group_hover("open-tab", |s| s.opacity(1.))
-                                .in_focus(|s| s.opacity(1.))
-                        }),
+                    self.button(
+                        close,
+                        i,
+                        if unsaved {
+                            format!("Close {title} · Unsaved changes")
+                        } else {
+                            format!("Close {title}")
+                        },
+                        on,
+                        cx,
+                    )
+                    .size(rems(1.55))
+                    .min_w_0()
+                    .mx_1()
+                    .px_0()
+                    .rounded_sm()
+                    .text_color(palette.secondary_text)
+                    .hover(move |style| style.bg(close_hover).text_color(text))
+                    .when(!on, |b| {
+                        b.opacity(0.)
+                            .group_hover("open-tab", |s| s.opacity(1.))
+                            .in_focus(|s| s.opacity(1.))
+                    }),
                 )
         };
         let tabs = self
@@ -426,19 +461,24 @@ impl Client {
             .border_b_1()
             .border_color(palette.divider)
             .child(tabs.flex_shrink().min_w_0())
-            .child(self.button("New", 1, "New", false, cx))
+            .child(
+                self.button("New", 1, "New", false, cx)
+                    .size(rems(1.85))
+                    .px_0()
+                    .mx_2(),
+            )
             .child(div().flex_1())
             .when(self.accessibility.tabs_overflow(), |d| {
                 let expanded = self.ui.drawer == Some("Tab list");
-                d.child(
-                    self.button("Tab list", 0, "⌄", expanded, cx)
-                        .when(expanded, |button| {
-                            button.child(super::chrome::menu_anchor(
-                                self.tab_list_panel(palette, cx),
-                                Corner::TopRight,
-                            ))
-                        }),
-                )
+                d.child(self.button("Tab list", 0, "Open tabs", expanded, cx).when(
+                    expanded,
+                    |button| {
+                        button.child(super::chrome::menu_anchor(
+                            self.tab_list_panel(palette, cx),
+                            Corner::TopRight,
+                        ))
+                    },
+                ))
             })
     }
     fn tab_list_panel(&self, p: &theme::Palette, cx: &Context<Self>) -> Div {

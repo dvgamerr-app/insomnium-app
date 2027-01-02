@@ -192,7 +192,6 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         self.check_auth_switch(cx)?;
-        self.check_environment_draft()?;
         if self.job.is_some() || self.dialog || self.confirm.is_some() {
             return Err("Finish the current operation before opening Home.".into());
         }

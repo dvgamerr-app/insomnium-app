@@ -256,7 +256,7 @@ impl Client {
                                 .as_ref()
                                 .and_then(|draft| draft.old.as_ref())
                                 .is_some_and(|old| &old.domain == domain);
-                        let marker = if folded { "▸" } else { "▾" };
+                        let marker = if folded { "Collapsed" } else { "Expanded" };
                         Some(
                             v_flex()
                                 .min_w_0()

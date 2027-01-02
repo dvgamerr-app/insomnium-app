@@ -1,4 +1,43 @@
 use super::*;
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum HistoryGroup {
+    Day(NaiveDate),
+    Month(NaiveDate),
+    Unknown,
+}
+
+fn history_local(ms: Option<i64>) -> Option<NaiveDateTime> {
+    let date = DateTime::from_timestamp_millis(ms?)?;
+    date.naive_utc()
+        .checked_add_offset(*date.with_timezone(&Local).offset())
+}
+
+impl HistoryGroup {
+    fn new(recorded: Option<NaiveDateTime>, today: NaiveDate) -> Self {
+        let Some(date) = recorded.map(|t| t.date()) else {
+            return Self::Unknown;
+        };
+        if (today - date).num_days() < 7 {
+            Self::Day(date)
+        } else {
+            Self::Month(date.with_day(1).unwrap())
+        }
+    }
+
+    fn title(self, today: NaiveDate) -> String {
+        match self {
+            Self::Day(date) => match (today - date).num_days() {
+                0 => "Today".into(),
+                1 => "Yesterday".into(),
+                _ => date.format("%A, %-d %b").to_string(),
+            },
+            Self::Month(month) => month.format("%B %Y").to_string(),
+            Self::Unknown => "Unknown date".into(),
+        }
+    }
+}
 
 #[path = "settings_view.rs"]
 mod settings_view;
@@ -57,32 +96,182 @@ impl Client {
             .child(Input::new(input))
     }
 
+    pub(super) fn toggle_history_group(&mut self, index: usize, cx: &App) {
+        let Some(entry) = self.data.history.get(index) else {
+            return;
+        };
+        let group = HistoryGroup::new(
+            history_local(entry.recorded_at_ms),
+            Local::now().date_naive(),
+        );
+        let searching = !self.history_search.read(cx).value().trim().is_empty();
+        let folds = &mut self.history_folds[usize::from(searching)];
+        if !folds.remove(&group) {
+            folds.insert(group);
+        }
+    }
+
     pub(super) fn history_view(&self, palette: &theme::Palette, cx: &Context<Self>) -> Div {
         let selected = &self.data.editor_request().id;
-        let entries = self
+        let query = self.history_search.read(cx).value().trim().to_lowercase();
+        let searching = !query.is_empty();
+        let folds = &self.history_folds[usize::from(searching)];
+        let today = Local::now().date_naive();
+        let mut entries: Vec<_> = self
             .data
             .history
             .iter()
             .enumerate()
-            .filter(|(_, entry)| !self.request_history || &entry.request.id == selected);
-        let limit = (self.collections.history_page + 1) * history_db::PAGE;
-        let mut visible = entries.peekable();
-        let empty = visible.peek().is_none();
+            .filter(|(_, entry)| !self.request_history || &entry.request.id == selected)
+            .filter(|(_, entry)| {
+                !searching
+                    || [
+                        entry.request.name.as_str(),
+                        entry.request.request_badge(),
+                        entry.response.status.as_str(),
+                        &entry.context_label(),
+                    ]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&query))
+            })
+            .map(|(index, entry)| {
+                let recorded = history_local(entry.recorded_at_ms);
+                (index, entry, recorded, HistoryGroup::new(recorded, today))
+            })
+            .collect();
+        entries
+            .sort_by_key(|(_, h, recorded, _)| std::cmp::Reverse(recorded.and(h.recorded_at_ms)));
+        let light = self.data.preferences.light;
+        let mut remaining = (self.collections.history_page + 1) * history_db::PAGE;
+        let mut more = false;
+        let empty = entries.is_empty();
         let mut list = self
             .accessibility
             .pane(v_flex().flex_1().min_h_0().items_start(), "history", cx)
             .overflow_y_scroll()
             .overflow_x_hidden();
-        for (i, h) in visible.by_ref().take(limit) {
-            let active =
-                matches!(self.response_source,ResponseSource::History{index,..} if index==i);
-            list = list.child(self.button(
-                "History",
-                i,
-                format!("{}  {}", h.response.status, h.request.name),
-                active,
-                cx,
-            ));
+        for rows in entries.chunk_by(|a, b| a.3 == b.3) {
+            if remaining == 0 {
+                more = true;
+                break;
+            }
+            let (first, _, _, group) = rows[0];
+            let heading = group.title(today);
+            let folded = folds.contains(&group);
+            let action = if folded { "Expand" } else { "Collapse" };
+            list = list.child(
+                self.button(
+                    "History group",
+                    first,
+                    format!("{action} {heading} ({})", rows.len()),
+                    false,
+                    cx,
+                )
+                .child(controls::icon(if folded {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                }))
+                .child(div().flex_1().min_w_0().truncate().child(heading))
+                .child(
+                    div()
+                        .text_color(palette.muted)
+                        .child(rows.len().to_string()),
+                ),
+            );
+            if folded {
+                continue;
+            }
+            more = rows.len() > remaining;
+            for &(i, h, recorded, _) in rows.iter().take(remaining) {
+                remaining -= 1;
+                let active =
+                    matches!(self.response_source,ResponseSource::History{index,..} if index==i);
+                let clock = recorded
+                    .map(|date| {
+                        date.format(if matches!(group, HistoryGroup::Month(_)) {
+                            "%-d %b %H:%M:%S"
+                        } else {
+                            "%H:%M:%S"
+                        })
+                        .to_string()
+                    })
+                    .unwrap_or_default();
+                let method = h.request.request_badge();
+                let status = &h.response.status;
+                let tone = match status.as_bytes().first() {
+                    Some(b'2') => theme::method("GET", light),
+                    Some(b'4' | b'5') => theme::method("DELETE", light),
+                    _ => palette.accent.into(),
+                };
+                let context = h.context_label();
+                let elapsed = format!("{} ms", h.response.elapsed_ms);
+                let timestamp = recorded.map_or_else(
+                    || "Unknown date".into(),
+                    |date| date.format("%Y-%m-%d %H:%M:%S").to_string(),
+                );
+                let label = format!(
+                    "{status}  {} · {method} · {context} · {timestamp} · {elapsed}",
+                    h.request.name
+                );
+                list = list.child(
+                    self.button("History", i, label, active, cx).child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(rems(2.25))
+                                            .text_xs()
+                                            .text_color(theme::method(method, light))
+                                            .child(controls::sidebar_badge(method)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(h.request.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(rems(4.5))
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tone)
+                                            .child(
+                                                status
+                                                    .split_whitespace()
+                                                    .next()
+                                                    .unwrap_or_default()
+                                                    .to_owned(),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(palette.muted)
+                                    .when(!clock.is_empty(), |row| {
+                                        row.child(div().flex_none().child(clock))
+                                    })
+                                    .child(div().flex_1().min_w_0().truncate().child(context))
+                                    .child(div().flex_none().child(elapsed)),
+                            ),
+                    ),
+                );
+            }
         }
         let clear = if self.request_history {
             "Clear request history"
@@ -136,19 +325,32 @@ impl Client {
                     self.data.editor_request().name
                 )))
             })
+            .child(
+                self.accessibility
+                    .field(71, self.history_search.read(cx).focus_handle(cx), "")
+                    .child(
+                        Input::new(&self.history_search)
+                            .prefix(controls::icon("search"))
+                            .cleanable(true),
+                    ),
+            )
             .when(empty, |d| {
                 d.child(
                     div()
                         .text_sm()
                         .text_color(palette.muted)
-                        .child("No saved responses in this view."),
+                        .child(if searching {
+                            "No matching history."
+                        } else {
+                            "No saved responses in this view."
+                        }),
                 )
             })
             .child(list)
-            .when(visible.peek().is_some(), |d| {
+            .when(more, |d| {
                 d.child(self.button("History more", 0, "Load older", false, cx))
             })
-            .when(!empty, |d| {
+            .when(!empty && !searching, |d| {
                 d.child(
                     v_flex()
                         .w_full()

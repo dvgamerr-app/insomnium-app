@@ -383,6 +383,7 @@ impl Session {
                     "early exit"
                 );
                 let data = LPARAM(std::ptr::from_mut(&mut session) as isize);
+                windows::Win32::Foundation::SetLastError(windows::Win32::Foundation::ERROR_SUCCESS);
                 if let Err(error) =
                     EnumDesktopWindows(Some(session.desktop), Some(find_window), data)
                 {
@@ -421,6 +422,10 @@ impl Session {
 
     fn exit(self) {
         self.close_request();
+        self.wait_exit();
+    }
+
+    fn wait_exit(self) {
         unsafe {
             assert_eq!(
                 WaitForSingleObject(self.process.hProcess, 15000),
@@ -670,9 +675,12 @@ fn missing_primary_announces_recovery_and_refuses_to_overwrite_backup() {
     ui.find("Restore the backup before saving");
     assert!(!profile.join("profile.yaml").exists());
     app.close_request();
-    ui.find("Unsaved changes. Save or close again to discard.");
+    ui.invoke("Exit:save · Save & Exit");
+    ui.find("Restore the backup before saving");
+    ui.enabled("Exit:discard · Exit Without Saving");
+    ui.invoke("Exit:discard · Exit Without Saving");
     drop(ui);
-    app.exit();
+    app.wait_exit();
     assert_eq!(fs::read(backup).unwrap(), data);
     assert!(!profile.join("profile.yaml").exists());
 }
@@ -731,7 +739,7 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.assert_tool_page("Console");
     ui.invoke_prefix("SelectTab · ");
     ui.open_bulk_edit("Request headers");
-    ui.invoke("Collection:menu · ＋");
+    ui.invoke("Collection:menu · Add");
     ui.find_prefix("SelectTab · ");
     ui.find("Collection:open · Open folder");
     ui.find("Collection:create · New collection");
@@ -744,15 +752,19 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.open_bulk_edit("Request headers");
     ui.invoke_prefix("Workspace · ");
     ui.invoke("Workspace:menu · Manage workspaces");
-    ui.invoke("Workspace:clone · Open from Git");
-    ui.find("Collection:github · Sign in with GitHub");
-    ui.invoke("Collection:gitlab · Sign in with GitLab");
+    ui.invoke("Workspace:add · Add workspace");
+    ui.invoke("Workspace:clone · Clone from Git");
+    ui.find("Collection:github · GitHub");
+    ui.invoke("Collection:gitlab · GitLab");
     ui.focus("GitLab account username");
     ui.assert_tool_page("Workspace");
     ui.find("Collection:account · Use saved account");
-    ui.find("Collection:another · Sign in");
+    ui.find("Collection:another · Connect to GitLab");
     ui.invoke("Collection:url · Git URL");
     ui.focus("Git clone URL");
+    app.press(0x1b);
+    ui.enabled("Close tool · Close Workspace");
+    ui.assert_no_control_prefix("Git clone URL");
     ui.invoke("Close tool · Close Workspace");
     ui.open_bulk_edit("Request headers");
     ui.invoke("Workspace · Local workspace");
@@ -760,18 +772,41 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.find("Workspace:open · Open workspace");
     ui.find("Workspace:settings · Workspace settings");
     ui.invoke("Workspace:menu · Manage workspaces");
+    ui.invoke("Workspace:preview · Local workspace");
+    ui.invoke_prefix("SelectTab · ");
+    ui.find("Search requests");
+    ui.invoke("Tool · Workspace");
+    let search_top = || unsafe {
+        ui.find("Find workspace")
+            .CurrentBoundingRectangle()
+            .unwrap()
+            .top
+    };
+    let before = search_top();
+    ui.invoke("Workspace:add · Add workspace");
     ui.find("Workspace:open · Open folder");
-    ui.find("Workspace:clone · Open from Git");
-    ui.find("Workspace:settings · Workspace settings");
-    ui.invoke("Workspace:settings · Workspace settings");
+    assert_eq!(search_top(), before);
+    ui.find("Workspace:clone · Clone from Git");
+    ui.find("Workspace:git · Git");
+    app.press(0x1b);
+    ui.invoke("Workspace:git · Git");
     ui.assert_tool_page("Workspace");
     ui.assert_no_control_prefix("Git:general");
     ui.assert_no_control_prefix("Git:environments");
+    ui.invoke("Workspace:general · General");
+    ui.find("Workspace:preview · Local workspace");
+    ui.invoke("Workspace:actions · Actions for Local workspace");
+    ui.find("Workspace:recent · Open workspace");
+    ui.invoke("Workspace:preview · Settings");
     ui.invoke("Close tool · Close Workspace");
     ui.invoke_prefix("Workspace · ");
     ui.invoke("Workspace:menu · Manage workspaces");
-    ui.invoke("Workspace:clone · Open from Git");
-    ui.invoke("Workspace:menu · Back to workspaces");
+    ui.invoke("Workspace:add · Add workspace");
+    ui.invoke("Workspace:clone · Clone from Git");
+    ui.assert_no_control_prefix("Workspace:menu · Back to workspaces");
+    ui.invoke("Clone:cancel · Cancel");
+    ui.invoke("Workspace:preview · Local workspace");
+    ui.invoke("Workspace:add · Add workspace");
     ui.find("Workspace:open · Open folder");
     ui.invoke("Close tool · Close Workspace");
     ui.open_bulk_edit("Request headers");
@@ -868,7 +903,8 @@ fn accessible_panels_bind_a_confirmed_os_snapshot_and_send_edited_rows() {
     ui.invoke("Bulk edit");
     ui.invoke("Tab · Settings");
     ui.invoke("Settings section · Appearance");
-    ui.find("Narrower");
+    ui.assert_no_control_prefix("Narrower");
+    ui.assert_no_control_prefix("Wider");
     ui.find("Zoom +");
     ui.open_environment();
     ui.assert_tool_page("Environment");
@@ -997,13 +1033,13 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     ui.find("Dock:branches · workspace-topic");
     ui.invoke("Dock:all · View all changes");
     ui.invoke("Git:advanced · Advanced");
-    ui.invoke("Git:branches · ⑂ workspace-topic ▾");
+    ui.invoke("Git:branches · workspace-topic");
     ui.find("Git:checkout · main");
     ui.invoke("Git:advanced · Back to advanced");
     wait_for("checked out workspace-topic", || {
         (git(&["branch", "--show-current"]).trim() == "workspace-topic").then_some(())
     });
-    ui.find("Git:branches · ⑂ workspace-topic ▾");
+    ui.find("Git:branches · workspace-topic");
     ui.invoke("Close tool · Close Sync Changes");
 
     ui.focus("Request URL");
@@ -1035,7 +1071,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     );
     ui.invoke_prefix("Dock:open · Save version (2) · ");
     ui.find("Dock:diff · Alpha/request-0.yaml");
-    ui.find("Dock:commit · Commit all (2)");
+    ui.find("Dock:commit · Save version on this device (2)");
     ui.invoke("Dock:all · View all changes");
     ui.find("Git:sync · Save version");
     ui.assert_no_control_prefix("Commit message");
@@ -1043,13 +1079,13 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     ui.focus("Commit message");
     ui.invoke("Git:edit-message · Hide message");
     ui.invoke("Git:advanced · Advanced");
-    ui.find("Git:branches · ⑂ workspace-topic ▾");
+    ui.find("Git:branches · workspace-topic");
     ui.invoke("Git:refresh · Refresh");
-    ui.invoke("Git:changes · ▾ Your changes (2)");
-    ui.invoke("Git:changes · ▸ Your changes (2)");
+    ui.invoke("Git:changes · Expanded Your changes (2)");
+    ui.invoke("Git:changes · Collapsed Your changes (2)");
     ui.assert_no_control_prefix("Git:conflicts");
-    ui.invoke("Git:recent · ▸ Recent commits");
-    ui.invoke("Git:recent · ▾ Recent commits");
+    ui.invoke("Git:recent · Collapsed Recent commits");
+    ui.invoke("Git:recent · Expanded Recent commits");
     ui.find("Git:diff · Beta/request-1.yaml");
     ui.invoke("Git:diff · Alpha/request-0.yaml");
     ui.find("Git:diff-tab · Overview");
@@ -1124,16 +1160,22 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     let ui = Controls::new(&app);
     ui.invoke("Clone from Git");
     ui.invoke("Collection:url · Git URL");
-    ui.focus("Git clone URL");
-    ui.assert_tool_page("Workspace");
-    app.type_text(remote.to_str().unwrap());
-    ui.invoke("Workspace:clone-options · Choose a different folder");
+    ui.assert_no_control_prefix("Tool · Workspace");
+    ui.focus("Workspace folder");
+    app.type_text(workspace.to_str().unwrap());
+    ui.enabled("Clone:existing · Open existing");
+    ui.assert_no_control_prefix("Clone:submit");
+    ui.invoke("Clone:cancel · Cancel");
+    ui.invoke("Clone from Git");
+    ui.invoke("Collection:url · Git URL");
     ui.focus("Workspace folder");
     app.type_text(destination.to_str().unwrap());
-    ui.invoke("Collection:submit · Clone and open");
+    ui.focus("Git clone URL");
+    app.type_text(remote.to_str().unwrap());
+    ui.invoke("Clone:submit · Clone & Open");
     ui.find("Select · GET  Alpha request");
     ui.find("Select · GET  Beta request");
-    ui.find_prefix("Dock:open · ✓ Synced · ");
+    ui.find_prefix("Dock:open · Synced · ");
     assert_eq!(
         git_at(&destination, &["branch", "--show-current"]).trim(),
         "workspace-topic"
@@ -1150,9 +1192,10 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     ui.invoke("Workspace · cloned workspace");
     ui.invoke("Workspace:settings · Workspace settings");
     ui.assert_tool_page("Workspace");
+    ui.invoke("Workspace:git · Git");
     ui.find("Git:open-repo · workspace.git");
     ui.assert_no_control_prefix("Git:auto-message");
-    ui.invoke("Git:advanced · Advanced");
+    ui.invoke("Git:advanced · Repository settings");
     ui.find("Git:auto-message · Suggest a version message");
     ui.find("Git:auto-check · Check for team updates");
     ui.invoke("Close tool · Close Workspace");
@@ -1171,11 +1214,11 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
         git_at(&destination, &["diff", "--name-only"]).trim(),
         "Alpha/request-0.yaml"
     );
-    ui.find_prefix("Dock:open · ↻ Sync (1) · ");
+    ui.find_prefix("Dock:open · Sync (1) · ");
     let before_sync = git_at(&destination, &["rev-parse", "HEAD"]);
-    ui.invoke_prefix("Dock:open · ↻ Sync (1) · ");
+    ui.invoke_prefix("Dock:open · Sync (1) · ");
     ui.invoke("Dock:sync · Sync now");
-    ui.find_prefix("Dock:open · ↻ Working… · ");
+    ui.find_prefix("Dock:open · Working… · ");
     ui.assert_no_control_prefix("Git:commit");
     ui.assert_no_control_prefix("Commit message");
     ui.assert_no_control_prefix("Git:sync · Sync now");
@@ -1185,7 +1228,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     wait_for("one-click team update", || {
         (git_at(&remote, &["rev-parse", "refs/heads/workspace-topic"]) != before_sync).then_some(())
     });
-    ui.find_prefix("Dock:open · ✓ Synced · ");
+    ui.find_prefix("Dock:open · Synced · ");
     assert_eq!(
         git_at(&destination, &["rev-parse", "HEAD"]),
         git_at(&remote, &["rev-parse", "refs/heads/workspace-topic"])
@@ -1203,7 +1246,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     let ui = Controls::new(&reopened);
     ui.find("Select · GET  Alpha request");
     ui.find("Select · GET  Beta request");
-    ui.find_prefix("Dock:open · ✓ Synced · ");
+    ui.find_prefix("Dock:open · Synced · ");
     assert_eq!(
         git_at(&destination, &["branch", "--show-current"]).trim(),
         "workspace-topic"
@@ -1223,7 +1266,7 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
         &destination,
         &["remote", "add", "alternate", other.to_str().unwrap()],
     );
-    ui.invoke_prefix("Dock:open · ✓ Synced · ");
+    ui.invoke_prefix("Dock:open · Synced · ");
     ui.invoke("Dock:all · View all changes");
     ui.invoke("Git:advanced · Advanced");
     ui.focus("Source Control remote");
@@ -1232,13 +1275,13 @@ fn source_control_switches_branches_and_reopens_a_workspace_repository() {
     ui.focus("Request URL");
     reopened.type_text("origin-only");
     reopened.command(0, 2);
-    ui.invoke_prefix("Dock:open · ↻ Sync (1) · ");
-    ui.invoke("Dock:commit-options · ⌄");
-    ui.invoke("Dock:commit-push · Commit all (1) & Push");
+    ui.invoke_prefix("Dock:open · Sync (1) · ");
+    ui.invoke("Dock:commit-options · More save options");
+    ui.invoke("Dock:commit-push · Save and share (1)");
     wait_for("published to displayed remote", || {
         (git_at(&remote, &["rev-parse", "refs/heads/workspace-topic"]) != before).then_some(())
     });
-    ui.find_prefix("Dock:open · ✓ Synced · ");
+    ui.find_prefix("Dock:open · Synced · ");
     assert_eq!(
         git_at(&other, &["rev-parse", "refs/heads/workspace-topic"]),
         before
@@ -1279,10 +1322,10 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     ui.invoke("Collection:url · Git URL");
     ui.focus("Git clone URL");
     app.type_text(remote.to_str().unwrap());
-    ui.assert_no_control_prefix("Workspace folder");
-    ui.invoke("Collection:submit · Clone and open");
+    ui.find("Workspace folder");
+    ui.invoke("Clone:submit · Clone & Open");
     ui.find("Select · GET  List users");
-    ui.find_prefix("Dock:open · ✓ Synced · ");
+    ui.find_prefix("Dock:open · Synced · ");
     let local = |args: &[&str]| git_at(&checkout, args);
     assert_eq!(local(&["branch", "--show-current"]).trim(), "team-default");
     local(&["config", "--local", "user.name", "Teammate"]);
@@ -1293,15 +1336,15 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     git(&["commit", "-am", "Team URL"]);
     git(&["push", remote.to_str().unwrap(), "team-default"]);
     let team_head = git(&["rev-parse", "HEAD"]);
-    ui.invoke_prefix("Dock:open · ✓ Synced · ");
-    ui.invoke("Dock:refresh · ↻");
-    ui.find("Dock:pull · Pull (1)");
+    ui.invoke_prefix("Dock:open · Synced · ");
+    ui.invoke("Dock:refresh · Refresh Git status");
+    ui.find("Dock:pull · Get updates (1)");
     assert_eq!(local(&["rev-parse", "origin/team-default"]), team_head);
     drop(ui);
     app.exit();
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
-    ui.find_prefix("Dock:open · ↓ Updates (1) · ");
+    ui.find_prefix("Dock:open · Updates (1) · ");
     ui.invoke_prefix("Dock:open · ");
     ui.invoke("Dock:all · View all changes");
     ui.invoke("Git:incoming · GET   List users");
@@ -1334,7 +1377,7 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     ui.focus("Commit message");
     app.type_text("custom-note");
     ui.invoke("Git:sync · Sync now");
-    ui.find_prefix("Dock:open · ↻ Working… · ");
+    ui.find_prefix("Dock:open · Working… · ");
     wait_for("local commit", || {
         local(&["log", "-1", "--format=%s"])
             .contains("custom-note")
@@ -1364,7 +1407,7 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     ui.invoke("Git:review-all · Use all team");
     assert_eq!(git_at(&remote, &["rev-parse", "HEAD"]), team_head);
     ui.find("Git:resolve-sync · Resolve & sync");
-    ui.invoke("Git:close-diff · ×");
+    ui.invoke("Git:close-diff · Close");
     ui.invoke("Git:batch-side · Team");
     ui.invoke("Git:sync · Sync");
     wait_for("team version written", || {
@@ -1376,7 +1419,7 @@ fn workspace_sync_recovers_offline_and_reviews_both_versions_before_sharing() {
     wait_for("resolved merge shared", || {
         (git_at(&remote, &["rev-parse", "HEAD"]) != team_head).then_some(())
     });
-    ui.find_prefix("Dock:open · ✓ Synced · ");
+    ui.find_prefix("Dock:open · Synced · ");
     assert_eq!(local(&["rev-parse", "HEAD^1"]), mine);
     assert_eq!(local(&["rev-parse", "HEAD^2"]), team_head);
     assert_eq!(
@@ -1413,11 +1456,18 @@ fn source_control_connects_multiple_collections_to_an_empty_workspace() {
     ui.invoke_prefix("Workspace · ");
     ui.invoke("Workspace:settings · Workspace settings");
     ui.assert_tool_page("Workspace");
+    ui.invoke("Workspace:git · Git");
     ui.invoke("Workspace:connect · Set up Git");
-    ui.invoke("Dock:close · ×");
+    ui.invoke("Dock:close · Close");
     ui.invoke("Close tool · Close Workspace");
     ui.invoke("Dock:open · Set up Git");
-    ui.find("Dock:github · Connect to GitHub");
+    assert!(matches!(
+        ui.control_name("Dock:github · ", true).as_str(),
+        "Dock:github · Connect to GitHub"
+            | "Dock:github · Choose repository"
+            | "Dock:github · Choose GitHub account"
+            | "Dock:github · Retry GitHub"
+    ));
     ui.find("Dock:gitlab · Connect to GitLab");
     ui.invoke("Dock:init · Initialize Git Repository");
     ui.focus("Workspace folder");
@@ -1455,7 +1505,7 @@ fn source_control_connects_multiple_collections_to_an_empty_workspace() {
     ui.invoke("Workspace:recent · Local workspace");
     ui.find("Select · GET  Alpha request");
     ui.invoke("Select · GET  Alpha request");
-    ui.invoke("Home · ← Home");
+    ui.invoke("Home");
     ui.find("Alpha request · Local workspace · GET");
     let second = root.path().join("second workspace");
     fs::create_dir(&second).unwrap();
@@ -1516,18 +1566,26 @@ fn collection_workspace_and_git_keep_separate_folder_drafts() {
     ui.invoke("Workspace:new-options · Advanced options");
     ui.focus("Workspace folder");
     app.type_text(workspace.to_str().unwrap());
-    ui.invoke("SelectTab · Orders");
+    ui.invoke("Workspace:cancel · Cancel");
+    ui.find("SelectTab · Orders");
+    assert!(!workspace.join("workspace.yaml").exists());
     ui.invoke("Dock:open · Set up Git");
     ui.invoke("Dock:init · Initialize Git Repository");
     ui.focus("Workspace folder");
     app.type_text(git.to_str().unwrap());
-    ui.invoke("Dock:close · ×");
+    ui.invoke("Dock:close · Close");
     ui.invoke("Tool · Collections");
     ui.invoke("Collection:submit · Create");
     ui.find("Collection opened");
     assert!(collection.join("collection.yaml").is_file());
-    ui.invoke("Tool · Workspace");
-    ui.invoke("Collection:submit · Create workspace");
+    ui.invoke_prefix("Workspace · ");
+    ui.invoke("Workspace:new · New workspace");
+    ui.focus("Workspace name");
+    app.type_text("Separate");
+    ui.invoke("Workspace:new-options · Advanced options");
+    ui.focus("Workspace folder");
+    app.type_text(workspace.to_str().unwrap());
+    ui.invoke("Workspace:create · Create");
     ui.find("Workspace · Separate");
     assert!(workspace.join("workspace.yaml").is_file());
     assert_eq!(fs::read_dir(git).unwrap().count(), 0);
@@ -1552,16 +1610,20 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
 
     ui.invoke("Workspace · Local workspace");
     ui.invoke("Workspace:new · New workspace");
-    ui.assert_tool_page("Workspace");
+    ui.assert_no_control_prefix("Tool · Workspace");
+    ui.focus("Workspace name");
+    app.type_text("Discard");
+    app.press(0x1b);
+    ui.find("Request URL");
+    ui.assert_no_control_prefix("Workspace name");
+    assert!(!root.path().join("profile/workspaces/Discard").exists());
+    ui.invoke("Workspace · Local workspace");
+    ui.invoke("Workspace:new · New workspace");
     ui.focus("Workspace name");
     app.type_text("Personal APIs");
-    ui.invoke_prefix("SelectTab · ");
-    ui.find("Request URL");
-    ui.invoke("Tool · Workspace");
-    ui.find("Workspace name");
     ui.assert_no_control_prefix("Workspace:new-git");
     ui.assert_no_control_prefix("Workspace folder");
-    ui.invoke("Collection:submit · Create workspace");
+    app.press(0x0d);
     ui.find("Workspace · Personal APIs");
     let local_manifest = read_yaml(&local.join("workspace.yaml")).unwrap();
     assert_eq!(local_manifest["name"], "Personal APIs");
@@ -1571,7 +1633,7 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     );
     ui.assert_no_control_prefix("Dock:open · Save version");
     ui.assert_no_control_prefix("Dock:open · Saved locally");
-    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
+    ui.assert_no_control_prefix("Dock:open · Synced");
 
     ui.invoke("Workspace · Personal APIs");
     ui.invoke("Workspace:new · New workspace");
@@ -1581,7 +1643,7 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.invoke("Workspace:new-git · Initialize Git");
     ui.focus("Workspace folder");
     app.type_text(repository.to_str().unwrap());
-    ui.invoke("Collection:submit · Create workspace");
+    ui.invoke("Workspace:create · Create");
     ui.find("Workspace · Team APIs");
     ui.find_prefix("Dock:open · Save version (");
     let git_manifest = read_yaml(&repository.join("workspace.yaml")).unwrap();
@@ -1597,7 +1659,7 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.find("Workspace · Personal APIs");
     ui.assert_no_control_prefix("Dock:open · Save version");
     ui.assert_no_control_prefix("Dock:open · Saved locally");
-    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
+    ui.assert_no_control_prefix("Dock:open · Synced");
     ui.invoke("Workspace · Personal APIs");
     ui.invoke("Workspace:recent · Team APIs");
     ui.find("Workspace · Team APIs");
@@ -1607,8 +1669,9 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.invoke("Workspace · Team APIs");
     ui.invoke("Workspace:settings · Workspace settings");
     ui.assert_tool_page("Workspace");
+    ui.invoke("Workspace:git · Git");
     ui.find("Workspace:connect · Set up team sync");
-    ui.invoke("Git:advanced · Advanced");
+    ui.invoke("Git:advanced · Repository settings");
     ui.invoke_prefix("SelectTab · ");
     ui.find("Request URL");
     ui.invoke("Tool · Workspace");
@@ -1619,7 +1682,7 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.enabled("Workspace · Team APIs");
     ui.assert_no_control_prefix("Dock:open · Save version");
     ui.assert_no_control_prefix("Dock:open · Saved locally");
-    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
+    ui.assert_no_control_prefix("Dock:open · Synced");
     assert_eq!(
         read_yaml(&repository.join("workspace.yaml")).unwrap(),
         git_manifest
@@ -1632,14 +1695,15 @@ fn workspace_creates_local_and_git_projects_and_reconnects_after_reopen() {
     ui.find("Workspace · Team APIs");
     ui.assert_no_control_prefix("Dock:open · Save version");
     ui.assert_no_control_prefix("Dock:open · Saved locally");
-    ui.assert_no_control_prefix("Dock:open · ✓ Synced");
+    ui.assert_no_control_prefix("Dock:open · Synced");
     ui.invoke("Workspace · Team APIs");
     ui.find("Workspace:recent · Personal APIs");
     ui.invoke("Workspace:settings · Workspace settings");
     ui.assert_tool_page("Workspace");
+    ui.invoke("Workspace:git · Git");
     ui.invoke("Git:reconnect · Reconnect Git");
     ui.find("Workspace:connect · Set up team sync");
-    ui.invoke("Git:advanced · Advanced");
+    ui.invoke("Git:advanced · Repository settings");
     ui.find("Git:disconnect · Disconnect Git…");
     ui.invoke("Close tool · Close Workspace");
     ui.find_prefix("Dock:open · Save version (");
@@ -1684,8 +1748,8 @@ fn search_inside_collapsed_collection_then_pin_and_reopen() {
     ui.assert_no_control_prefix("SelectTab · Other Needle");
     ui.invoke("Close tool · Close Environment");
     ui.find("Request URL");
-    ui.find("Fold · ▸ Catalog");
-    ui.invoke("Fold · ▸ Catalog");
+    ui.find("Fold · Collapsed Catalog");
+    ui.invoke("Fold · Collapsed Catalog");
     let last = ui.focus("Select · GET  Needle");
     wait_for("focused row scrolled into view", || unsafe {
         let row = last.CurrentBoundingRectangle().ok()?;
@@ -1693,8 +1757,8 @@ fn search_inside_collapsed_collection_then_pin_and_reopen() {
         (row.top >= area.top && row.bottom <= area.bottom && row.bottom > row.top).then_some(())
     });
     drop(last);
-    ui.invoke("Fold · ▾ Catalog");
-    ui.find("Fold · ▸ Catalog");
+    ui.invoke("Fold · Expanded Catalog");
+    ui.find("Fold · Collapsed Catalog");
     let search = ui.focus("Search requests");
     app.type_text("nEeDle");
     ui.find("Select · GET  Other Needle");
@@ -1730,7 +1794,7 @@ fn search_inside_collapsed_collection_then_pin_and_reopen() {
     );
     unsafe { MoveWindow(app.window, 18, 22, 1200, 760, true).unwrap() };
     ui.invoke("Pin");
-    ui.find("Select · ★ GET  Needle");
+    ui.find("Select · Pinned GET  Needle");
     ui.invoke("Filter collection · Current");
     ui.find("Select · GET  Other Needle");
     app.command(0, 2);
@@ -1963,9 +2027,9 @@ fn runner_presets_confirm_only_the_selected_request_and_save_the_report() {
     ui.find("Cancelled");
     ui.invoke_prefix("Runner down · ");
     ui.invoke_prefix("Runner up · ");
-    ui.invoke_prefix("Runner toggle · ☑ Other");
-    ui.find_prefix("Runner toggle · ☐ Other");
-    ui.invoke("Runner rounds · +");
+    ui.invoke_prefix("Runner toggle · Checked Other");
+    ui.find_prefix("Runner toggle · Unchecked Other");
+    ui.invoke("Runner rounds · Increase");
     ui.invoke("Advanced settings");
     ui.invoke("Run all · Run");
     ui.find("Run all · Confirm Run");
@@ -2118,6 +2182,9 @@ fn blank_app_creates_linked_collection_and_restores_autosaved_scripts_and_output
     wait_for("test script in request YAML", || {
         (read_yaml(&request_path)?["tests"] == script).then_some(())
     });
+    ui.assert_no_control_prefix("Request chaining outputs");
+    ui.invoke("Response variables · Variables");
+    ui.invoke("Edit outputs · Edit rules");
     ui.focus("Request chaining outputs");
     app.type_text(outputs);
     wait_for("chaining outputs in request YAML", || {
@@ -2144,6 +2211,9 @@ fn blank_app_creates_linked_collection_and_restores_autosaved_scripts_and_output
         let source = saved["tests"].as_str()?;
         (source.contains(script) && source.contains("/* restored */")).then_some(())
     });
+    ui.assert_no_control_prefix("Request chaining outputs");
+    ui.invoke("Response variables · Variables");
+    ui.invoke("Edit outputs · Edit rules");
     ui.focus("Request chaining outputs");
     reopened.type_text("edited");
     wait_for(
@@ -2224,6 +2294,7 @@ fn yaml_autosave_reloads_external_edits_and_protects_editor_conflicts() {
     ui.focus("Request URL");
     app.type_text("local-draft");
     ui.find_prefix("Not saved · Collection files changed");
+    ui.find("Close request · Close File first · Unsaved changes");
     assert_eq!(fs::read(&path).unwrap(), invalid);
 
     external["name"] = "Competing external edit".into();
@@ -2236,9 +2307,23 @@ fn yaml_autosave_reloads_external_edits_and_protects_editor_conflicts() {
     assert_eq!(read_yaml(&path).unwrap(), external);
 
     app.close_request();
-    ui.find("Unsaved changes. Save or close again to discard.");
+    let [cancel, discard, save] = [
+        "Exit:cancel · Cancel",
+        "Exit:discard · Exit Without Saving",
+        "Exit:save · Save & Exit",
+    ]
+    .map(|name| unsafe { ui.enabled(name).CurrentBoundingRectangle().unwrap() });
+    assert_eq!((cancel.top, cancel.bottom), (save.top, save.bottom));
+    assert_eq!((discard.top, discard.bottom), (save.top, save.bottom));
+    assert!(cancel.right < discard.left && discard.right < save.left);
+    app.press(0x1B); // Escape
+    ui.enabled("SelectTab · File first");
+    app.close_request();
+    ui.enabled("Exit:save · Save & Exit");
+    app.close_request();
+    ui.invoke("Exit:discard · Exit Without Saving");
     drop(ui);
-    app.exit();
+    app.wait_exit();
     assert_eq!(read_yaml(&path).unwrap(), external);
 
     let reopened = Session::open(root.path());
@@ -2252,7 +2337,7 @@ fn yaml_autosave_reloads_external_edits_and_protects_editor_conflicts() {
     write_yaml(&path, &external);
     ui.find("Files changed while editing. Review the changes before reloading.");
     ui.find("SelectTab · Competing external edit");
-    ui.invoke("Collection:menu · ＋");
+    ui.invoke("Collection:menu · Add");
     ui.invoke("Collection:reload · Reload from disk");
     ui.find("This will discard unsaved request and variable edits in this collection.");
     ui.find("Cancel");
@@ -2261,8 +2346,19 @@ fn yaml_autosave_reloads_external_edits_and_protects_editor_conflicts() {
     ui.find("SelectTab · Reviewed version");
     ui.find("Changes saved");
     assert_eq!(read_yaml(&path).unwrap(), external);
+    ui.find("Close request · Close Reviewed version");
+    ui.focus("Request URL");
+    reopened.type_text("save-on-exit");
+    reopened.close_request();
+    ui.invoke("Exit:save · Save & Exit");
     drop(ui);
-    reopened.exit();
+    reopened.wait_exit();
+    assert!(
+        read_yaml(&path).unwrap()["url"]
+            .as_str()
+            .unwrap()
+            .contains("save-on-exit")
+    );
 }
 
 #[test]
@@ -2317,6 +2413,21 @@ fn timed_out_body_drops_the_peer_and_saves_only_a_failure_summary() {
     assert!(!timeline.lines().any(|line| line == "* Start"));
     assert!(!history.to_string().contains("code=fixture"));
     assert!(!history.to_string().contains("partial-result"));
+    ui.focus("Request URL");
+    app.type_text("changed");
+    app.command(0, 2);
+    ui.find("Saved locally");
+    drop(ui);
+    app.exit();
+
+    let app = Session::open(root.path());
+    let ui = Controls::new(&app);
+    ui.find("Send");
+    ui.assert_no_control_prefix("Response preview");
+    assert_eq!(
+        saved_fixture(root.path()).unwrap()["history"][0]["response"]["status"],
+        "Error"
+    );
     drop(ui);
     app.exit();
 }
@@ -2494,9 +2605,9 @@ fn shadowing_a_selected_global_tag_before_insertion_preserves_the_url() {
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
     ui.invoke("Pick tag · URL tags");
-    ui.invoke("Choose tag · region · Global");
+    ui.invoke("Edit tag · region · Global");
     ui.open_environment();
-    ui.invoke("EnvUI:bulk · Bulk Edit");
+    ui.assert_no_control_prefix("EnvUI:bulk");
     ui.invoke("EnvUI:private-bulk · Show private variables");
     ui.focus("Private environment");
     app.type_text("region=temporary_fixture");
@@ -2512,6 +2623,30 @@ fn shadowing_a_selected_global_tag_before_insertion_preserves_the_url() {
     let private: Value = serde_json::from_slice(&vault::unprotect(&protected).unwrap()).unwrap();
     assert_eq!(private["variables"], "region=temporary_fixture");
     assert_eq!(saved["requests"][0]["url"], url);
+    drop(ui);
+    app.exit();
+}
+
+#[test]
+#[ignore = "requires Windows GPUI on a private desktop"]
+fn live_grpc_replaces_the_test_results_tab_even_on_failure() {
+    let root = fixture();
+    seed(
+        root.path(),
+        serde_json::json!({"requests":[{
+            "id":uuid::Uuid::new_v4().to_string(), "kind":"gRPC",
+            "url":"http://127.0.0.1:1/demo.Chat/Stream", "query":"{invalid"
+        }]}),
+    );
+    let app = Session::open(root.path());
+    let ui = Controls::new(&app);
+    ui.invoke("Tab · Body");
+    ui.invoke("Test Results");
+    ui.find("Response preview");
+    ui.invoke("Live gRPC");
+    ui.find("Response options · Filter response");
+    ui.find("Response preview");
+    ui.enabled("Copy");
     drop(ui);
     app.exit();
 }
@@ -2561,6 +2696,20 @@ fn request_drafts_follow_the_row_and_protocol_across_navigation() {
 
     let app = Session::open(root.path());
     let ui = Controls::new(&app);
+    ui.invoke("Request options");
+    ui.invoke("Delete");
+    ui.invoke("Confirm action · Delete");
+    ui.find("Row:undo · Undo");
+    app.command(0, 2);
+    ui.find("Saved locally");
+    let deleted = saved_fixture(root.path()).unwrap();
+    let protected = STANDARD
+        .decode(deleted["private"].as_str().unwrap())
+        .unwrap();
+    let private: Value = serde_json::from_slice(&vault::unprotect(&protected).unwrap()).unwrap();
+    assert!(private.get("body_drafts").is_none());
+    ui.invoke("Row:undo · Undo");
+    ui.find("Request restored");
     ui.invoke("Protocol · WebSocket");
     ui.invoke("Choose protocol · HTTP");
     app.command(0, 2);
@@ -2969,7 +3118,7 @@ fn send_chains_outputs_across_tabs_and_clears_them_without_saving_values() {
     ui.invoke("Send");
     respond("/users/local-only-483", "{}");
     ui.find("Complete · Result kept out of history");
-    ui.invoke("Tab · Scripts");
+    ui.invoke("Response variables · Variables");
     ui.invoke("Clear outputs");
     ui.find("Session outputs cleared");
     ui.invoke("Send");
@@ -3041,7 +3190,7 @@ fn saves_a_clicked_response_value_and_sends_it_from_another_tab() {
     ui.find("Preview · JSON");
     ui.invoke("Raw");
     ui.find("Response options · Filter raw response");
-    let open_variable_dialog = || {
+    let open_output_menu = || {
         let preview = ui.find("Response preview");
         let (bounds, dpi) = unsafe {
             (
@@ -3080,12 +3229,26 @@ fn saves_a_clicked_response_value_and_sends_it_from_another_tab() {
             };
             assert_ne!(sent.0, 0);
         }
+        ui.find("Copy value");
+    };
+    ui.invoke_prefix("Protocol · HTTP");
+    ui.invoke("Choose method · POST");
+    ui.find("Protocol · HTTP · POST");
+    open_output_menu();
+    ui.assert_no_control_prefix("Save as variable");
+    ui.invoke("Copy JSONPath");
+    ui.invoke_prefix("Protocol · HTTP");
+    ui.invoke("Choose method · GET");
+    ui.find("Protocol · HTTP · GET");
+    let open_variable_dialog = || {
+        open_output_menu();
         ui.invoke("Save as variable…");
         ui.find("Variable name");
     };
     open_variable_dialog();
     ui.invoke("Save variable");
-    ui.find("Request chaining outputs");
+    ui.find("Response variables · Variables");
+    ui.assert_no_control_prefix("Request chaining outputs");
     wait_for("producer output mapping to be saved", || {
         let saved = saved_fixture(root.path())?;
         let rule = saved["requests"][0]["outputs"].as_str()?;
@@ -3098,7 +3261,7 @@ fn saves_a_clicked_response_value_and_sends_it_from_another_tab() {
     open_variable_dialog();
     ui.invoke("Save variable");
     ui.invoke("Replace variable");
-    ui.enabled("Request chaining outputs");
+    ui.enabled("Response variables · Variables");
     ui.invoke("Timeline");
     wait_for("timeline layout", || unsafe {
         let raw = ui
@@ -3130,16 +3293,18 @@ fn saves_a_clicked_response_value_and_sends_it_from_another_tab() {
     });
     ui.find("Changes saved");
     ui.invoke("SelectTab · Profile");
+    // The previous tab still exposes the URL field while its header list is visible.
+    ui.find("Response options · Filter response");
     ui.focus("Request URL");
     app.type_text(&format!("http://{addr}/users/"));
     app.type_text("{{to");
-    ui.invoke("Choose tag · token · Output");
+    ui.invoke("Choose tag · token · Output · GET Login");
     wait_for("autocomplete returned focus to URL", || unsafe {
         let suggestion = ui
             .ui
             .CreatePropertyCondition(
                 UIA_NamePropertyId,
-                &VARIANT::from("Choose tag · token · Output"),
+                &VARIANT::from("Choose tag · token · Output · GET Login"),
             )
             .unwrap();
         if ui.root.FindFirst(TreeScope_Children, &suggestion).is_ok() {
@@ -3160,7 +3325,7 @@ fn saves_a_clicked_response_value_and_sends_it_from_another_tab() {
     app.exit();
     assert_eq!(
         saved_fixture(root.path()).unwrap()["requests"][1]["url"],
-        format!("http://{addr}/users/{{{{ token }}}}")
+        format!("http://{addr}/users/{{{{token}}}}")
     );
     for file in ["Default/request-0.yaml", "Default/request-1.yaml"] {
         assert!(
@@ -3239,28 +3404,13 @@ fn close_cancels_held_send_and_reopen_does_not_replay_it() {
     let (app, l, mut socket, data) = held_send(root.path(), "HTTP");
     app.close_request();
     assert_closed(&mut socket);
-    wait_for("shutdown after cancellation", || unsafe {
-        if WaitForSingleObject(app.process.hProcess, 200) == WAIT_OBJECT_0 {
-            return Some(());
-        }
-        // The first close can destroy the HWND while the process is still shutting down.
-        if let Err(error) = PostMessageW(Some(app.window), WM_CLOSE, WPARAM(0), LPARAM(0)) {
-            assert_eq!(
-                error.code(),
-                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.to_hresult()
-            );
-            assert_eq!(
-                WaitForSingleObject(app.process.hProcess, 15000),
-                WAIT_OBJECT_0
-            );
-            return Some(());
-        }
-        None
-    });
-    let mut code = 1;
-    unsafe { GetExitCodeProcess(app.process.hProcess, &mut code).unwrap() }
-    assert_eq!(code, 0);
-    drop(app);
+    let ui = Controls::new(&app);
+    ui.enabled("Send");
+    app.close_request();
+    ui.focus("Exit:discard · Exit Without Saving");
+    app.press(0x0D); // Enter
+    drop(ui);
+    app.wait_exit();
     assert_eq!(fs::read(&path).unwrap(), data);
     Session::open(root.path()).exit();
     assert_eq!(
@@ -3405,10 +3555,10 @@ fn sidebar_folder_actions_preserve_scoped_variables_and_confirm_deletion() {
     ui.invoke("Collection:tools · Shop/Catalog");
     ui.assert_no_control_prefix("SelectTab · New Request");
     ui.invoke("Tree:variables · Variables");
-    ui.assert_tool_page("Shop");
+    ui.assert_tool_page("Shop/Catalog");
     ui.invoke("SelectTab · Home");
     ui.find("Request URL");
-    ui.invoke("Tool · Shop");
+    ui.invoke("Tool · Shop/Catalog");
     ui.invoke("Var:bulk · Bulk Edit");
     ui.focus("Group variables");
     app.type_text("currency=THB");
@@ -3501,29 +3651,21 @@ fn environment_and_network_settings_keep_private_values_and_request_overrides_sc
     app.type_text("QA");
     ui.invoke("EnvUI:create · Create");
     ui.find("Choose env · QA");
-    ui.invoke("EnvUI:add · Add variable");
-    ui.focus("Variable key");
-    app.type_text("fixtureLabel");
-    ui.invoke("EnvUI:draft-private · Public · Make private");
-    ui.find("EnvUI:draft-private · 🔒 Private · Make public");
-    ui.focus("Variable value");
-    app.type_text("original-example");
-    ui.invoke("EnvUI:save-row · Save variable");
-    ui.invoke("EnvUI:edit · Edit");
-    ui.invoke("EnvUI:draft-private · 🔒 Private · Make public");
-    ui.invoke("EnvUI:draft-private · Public · Make private");
-    ui.find("EnvUI:draft-private · 🔒 Private · Make public");
-    ui.focus("Variable value");
-    app.type_text("edited-example");
-    ui.invoke("EnvUI:save-row · Save variable");
-    ui.invoke("EnvUI:remove-row · Delete private variable “fixtureLabel”");
-    ui.find("EnvUI:confirm-delete · Confirm delete “fixtureLabel”");
-    ui.invoke("EnvUI:cancel-delete · Cancel deletion");
-    ui.find("EnvUI:edit · Edit");
-    ui.invoke("EnvUI:bulk · Bulk Edit");
+    ui.find("Tab · Environment · Base environment");
+    ui.assert_no_control_prefix("EnvUI:bulk");
+    ui.assert_no_control_prefix("EnvUI:add");
+    ui.assert_no_control_prefix("Private environment");
+    ui.invoke("EnvUI:private-bulk · Show private variables");
+    ui.focus("Private environment");
+    app.type_text("fixtureLabel=edited-example");
+    ui.invoke("EnvUI:private-bulk · Hide private variables");
+    ui.find("EnvUI:private-bulk · Show private variables");
+    ui.assert_no_control_prefix("Private environment");
     ui.focus("Environment overrides");
     app.type_text("region=APAC");
-    ui.invoke("EnvUI:bulk · Table Editor");
+    ui.find("Tab · Environment · Base environment");
+    ui.invoke("EnvUI:use · Use");
+    ui.find("Tab · Environment · QA");
     ui.invoke("Close tool · Close Environment");
 
     ui.invoke("Tab · Settings");
@@ -3626,11 +3768,24 @@ fn environment_and_network_settings_keep_private_values_and_request_overrides_sc
     ui.open_environment();
     ui.assert_tool_page("Environment");
     ui.invoke("Base environment · Base");
+    ui.find("Tab · Environment · QA");
+    ui.invoke("SelectTab · Second");
+    ui.find("Search requests");
+    ui.invoke("Tool · Environment");
+    ui.invoke("EnvUI:use · Use");
     ui.find("Tab · Environment · Base environment");
-    ui.invoke("EnvUI:remove-row · Delete private variable “fixtureLabel”");
-    ui.invoke("EnvUI:confirm-delete · Confirm delete “fixtureLabel”");
-    ui.find("Changes saved");
-    ui.assert_no_control_prefix("EnvUI:edit · Edit");
+    ui.invoke("EnvUI:private-bulk · Show private variables");
+    ui.focus("Private environment");
+    app.press(0x23); // End
+    for _ in "fixtureLabel=edited-example".chars() {
+        app.press(0x08); // Backspace
+    }
+    app.command(0, 2);
+    ui.find("Saved locally");
+    let saved = saved_fixture(root.path()).unwrap();
+    let protected = STANDARD.decode(saved["private"].as_str().unwrap()).unwrap();
+    let private: Value = serde_json::from_slice(&vault::unprotect(&protected).unwrap()).unwrap();
+    assert_eq!(private["variables"], "");
     drop(ui);
     app.exit();
 }

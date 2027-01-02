@@ -117,7 +117,7 @@ impl Sidebar {
                 let folded = !searching && collapsed.contains(path.as_str());
                 if !seen.contains(path.as_str()) {
                     seen.insert(path.clone());
-                    let arrow = if folded { "▸" } else { "▾" };
+                    let arrow = if folded { "Collapsed" } else { "Expanded" };
                     self.rows.push(Row {
                         action: "Fold",
                         index: self.fold_paths.len(),
@@ -133,7 +133,7 @@ impl Sidebar {
                 depth = level + 1;
             }
             if !hidden {
-                let pin = if item.pinned { "★ " } else { "" };
+                let pin = if item.pinned { "Pinned " } else { "" };
                 self.rows.push(Row {
                     action: "Select",
                     index,
@@ -163,9 +163,9 @@ impl Sidebar {
                     label: format!(
                         "{} {name}",
                         if collapsed.contains(path.as_str()) {
-                            "▸"
+                            "Collapsed"
                         } else {
-                            "▾"
+                            "Expanded"
                         }
                     )
                     .into(),
@@ -196,9 +196,9 @@ impl Sidebar {
                     let path = format!("{}/{part}", parent.trim_end_matches('/'));
                     if seen.insert(path.clone()) {
                         let arrow = if collapsed.contains(path.as_str()) {
-                            "▸"
+                            "Collapsed"
                         } else {
-                            "▾"
+                            "Expanded"
                         };
                         extra.push((
                             name,

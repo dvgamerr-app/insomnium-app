@@ -1,7 +1,10 @@
 use super::*;
 
-pub(super) fn body_size(response: &Response) -> String {
-    let n = match response.body.strip_prefix("Base64:\n") {
+fn body_bytes(response: &Response) -> usize {
+    if let Some(large) = &response.large {
+        return large.len;
+    }
+    match response.body.strip_prefix("Base64:\n") {
         Some(encoded) if response.binary => {
             let padding = encoded
                 .as_bytes()
@@ -13,7 +16,10 @@ pub(super) fn body_size(response: &Response) -> String {
             (encoded.len() * 3 / 4).saturating_sub(padding)
         }
         _ => response.body.len(),
-    };
+    }
+}
+pub(super) fn body_size(response: &Response) -> String {
+    let n = body_bytes(response);
     match n {
         0..1000 => format!("{n} B"),
         1000..1_000_000 => format!("{:.1} KB", n as f64 / 1000.),
@@ -266,7 +272,9 @@ impl Client {
                                 .field(47, self.fields[47].read(cx).focus_handle(cx), "")
                                 .flex_1()
                                 .min_w_0()
-                                .child(Input::new(&self.fields[47]).appearance(false)),
+                                .child(Input::new(&self.fields[47]).appearance(false))
+                                .relative()
+                                .children(self.completion_popup(47, Point::default(), cx)),
                         )
                         .child(key(if editing { "Replace row" } else { "Add row" }))
                         .when(editing, |d| {
@@ -296,6 +304,126 @@ impl Client {
             )
         })
     }
+    pub(super) fn paged_response(&self) -> Option<&Arc<Response>> {
+        self.visible_response().filter(|r| {
+            !r.binary
+                && !self.headers
+                && self.formatted.is_none()
+                && !self.transcript
+                && self.ui.active_tool != Some(Tool::Runner)
+                && matches!(self.ui.response_tab, None | Some("Raw"))
+                && (r.large.is_some() || r.body.len() > 128 * 1024)
+        })
+    }
+
+    pub(super) fn current_response_page(&self) -> Option<(usize, &str)> {
+        let response = self.paged_response()?;
+        if let Some((owner, index, text)) = &self.response_page
+            && owner.as_ptr() == Arc::as_ptr(response)
+        {
+            return Some((*index, text));
+        }
+        Some((
+            0,
+            &response.body[..response.body.ceil_char_boundary(crate::large_body::PAGE)],
+        ))
+    }
+
+    pub(super) fn load_response_page(
+        &mut self,
+        target: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        use crate::large_body::PAGE;
+        let response = self.paged_response().ok_or("No paged response")?.clone();
+        let count = body_bytes(&response).div_ceil(PAGE);
+        let page = if target == 0 {
+            self.fields[11].read(cx).value().trim().parse().unwrap_or(0)
+        } else {
+            target
+        };
+        if !(1..=count).contains(&page) {
+            return Err(format!("Enter a page between 1 and {count}"));
+        }
+        self.fields[11].update(cx, |state, cx| state.set_value("", window, cx));
+        let index = page - 1;
+        let owner = Arc::downgrade(&response);
+        let task = cx.background_executor().spawn(async move {
+            if let Some(file) = &response.large {
+                return String::from_utf8(file.read_page(index)?).map_err(|_| {
+                    "Page is not valid UTF-8. Download the original bytes.".to_owned()
+                });
+            }
+            let text = &response.body;
+            Ok(
+                text[text.ceil_char_boundary(index * PAGE)..text.ceil_char_boundary(page * PAGE)]
+                    .to_owned(),
+            )
+        });
+        self.page_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .paged_response()
+                    .is_some_and(|r| Arc::as_ptr(r) == owner.as_ptr())
+                {
+                    match result {
+                        Ok(text) => {
+                            app.response_page = Some((owner, index, text));
+                            app.response_editor = None;
+                            app.response_scroll.set_offset(point(px(0.), px(0.)));
+                        }
+                        Err(error) => app.message = error,
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+        Ok(())
+    }
+
+    pub(super) fn response_pager(&self, p: &theme::Palette, cx: &Context<Self>) -> Option<Div> {
+        let r = self.paged_response()?;
+        let total = body_bytes(r).div_ceil(crate::large_body::PAGE);
+        let page = self.current_response_page()?.0 + 1;
+        let button =
+            |target, label: &'static str| self.button("Response:page", target, label, false, cx);
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(p.divider)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.secondary_text)
+                        .child(format!("Page {page} of {total}")),
+                )
+                .when(page > 1, |d| d.child(button(page - 1, "Previous")))
+                .when(page < total, |d| d.child(button(page + 1, "Next")))
+                .child(
+                    self.accessibility
+                        .field(11, self.fields[11].read(cx).focus_handle(cx), "")
+                        .w(rems(4.5))
+                        .child(Input::new(&self.fields[11]).h(rems(1.8))),
+                )
+                .child(button(0, "Go"))
+                .when(r.large.is_some(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Find and Copy use this page · Download saves all"),
+                    )
+                }),
+        )
+    }
+
     pub(super) fn can_find_response(&self) -> bool {
         self.response_editor.is_some()
             && (!self.headers || self.ui.response_tab == Some("Header text"))
@@ -308,7 +436,7 @@ impl Client {
             .is_some_and(|r| !r.binary && r.body.trim_start().starts_with(['{', '[']));
         let body = !self.headers && matches!(active, None | Some("Raw"));
         let tab = |action, label: &'static str, on| {
-            self.button(action, 0, label, on, cx).px_2().text_sm()
+            self.button(action, 0, label, on, cx).px_1().text_sm()
         };
         let key = |action| self.button(action, 0, action, false, cx);
         let title = if self.headers {
@@ -351,59 +479,94 @@ impl Client {
         } else {
             title.to_owned()
         };
-        v_flex()
-            .w_full()
-            .flex_none()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .w_full()
-                    .px_1()
-                    .border_b_1()
-                    .border_color(palette.divider)
-                    .child(tab(
-                        "Preview",
-                        if json { "JSON" } else { "Body" },
-                        !self.headers && active.is_none(),
-                    ))
-                    .child(tab("Raw", "Raw", active == Some("Raw")))
-                    .child(tab("Raw headers", "Headers", self.headers))
-                    .when(self.request_visible(), |d| {
+        let tabs = v_flex().w_full().flex_none().child(
+            h_flex()
+                .flex_wrap()
+                .w_full()
+                .px_1()
+                .border_b_1()
+                .border_color(palette.divider)
+                .child(tab(
+                    "Preview",
+                    if json { "JSON" } else { "Body" },
+                    !self.headers && active.is_none(),
+                ))
+                .child(tab("Raw", "Raw", active == Some("Raw")))
+                .child(tab("Raw headers", "Headers", self.headers))
+                .when(
+                    self.request_visible()
+                        && matches!(self.data.editor_request().kind.as_str(), "HTTP" | "GraphQL"),
+                    |d| {
                         d.child(tab(
+                            "Response variables",
+                            "Variables",
+                            active == Some("Response variables"),
+                        ))
+                    },
+                )
+                .when(self.request_visible(), |d| {
+                    d.child(
+                        tab(
                             "Test Results",
                             "Test Results",
                             active == Some("Test Results"),
-                        ))
-                    })
-                    .child(tab(
-                        "Response cookies",
-                        "Cookies",
-                        active == Some("Response cookies"),
-                    ))
-                    .child(tab("Timeline", "Timeline", active == Some("Timeline"))),
-            )
-            .child(
-                h_flex()
-                    .px_2()
-                    .min_h(rems(2.))
-                    .flex_wrap()
-                    .border_b_1()
-                    .border_color(palette.divider)
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(palette.muted)
-                            .child(title),
+                        )
+                        .when(self.ui.pending_tests.is_some(), |d| {
+                            d.child(div().ml_1().text_xs().child("Running"))
+                        })
+                        .when_some(
+                            self.ui
+                                .test_result
+                                .as_deref()
+                                .filter(|_| self.ui.pending_tests.is_none()),
+                            |d, result| {
+                                let passed = result.starts_with("Script complete");
+                                d.child(
+                                    controls::icon(if passed { "check" } else { "close" })
+                                        .ml_1()
+                                        .text_color(theme::method(
+                                            if passed { "GET" } else { "DELETE" },
+                                            self.data.preferences.light,
+                                        )),
+                                )
+                            },
+                        ),
                     )
-                    .child(
-                        h_flex()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(palette.divider)
-                            .gap_1()
-                            .when(self.can_find_response(), |d| d.child(key("Find response")))
-                            .when(body, |d| {
+                })
+                .child(tab(
+                    "Response cookies",
+                    "Cookies",
+                    active == Some("Response cookies"),
+                ))
+                .child(tab("Timeline", "Timeline", active == Some("Timeline"))),
+        );
+        if active == Some("Response variables") {
+            return tabs;
+        }
+        tabs.child(
+            h_flex()
+                .px_2()
+                .min_h(rems(2.))
+                .flex_wrap()
+                .border_b_1()
+                .border_color(palette.divider)
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(title),
+                )
+                .child(
+                    h_flex()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(palette.divider)
+                        .gap_1()
+                        .when(self.can_find_response(), |d| d.child(key("Find response")))
+                        .when(
+                            body && self.visible_response().is_none_or(|r| r.large.is_none()),
+                            |d| {
                                 d.child(self.button(
                                     "Response options",
                                     0,
@@ -415,52 +578,67 @@ impl Client {
                                     self.ui.drawer == Some("Response options"),
                                     cx,
                                 ))
-                            })
-                            .when(self.headers, |d| {
-                                d.child(
-                                    if active == Some("Header text") {
-                                        self.button("Raw headers", 1, "Table", false, cx)
-                                    } else {
-                                        self.button("Header text", 0, "View text", false, cx)
-                                    }
-                                    .border_0()
-                                    .text_xs()
-                                    .bg(transparent_black()),
-                                )
-                            })
-                            .child(div().h(rems(1.)).w(px(1.)).bg(palette.divider))
-                            .when(body, |d| d.child(key("Download")))
-                            .child(self.button(
-                                "Copy",
-                                0,
-                                if self.output().contains('\0') {
-                                    "Copy Base64"
+                            },
+                        )
+                        .when(self.headers, |d| {
+                            d.child(
+                                if active == Some("Header text") {
+                                    self.button("Raw headers", 1, "Table", false, cx)
                                 } else {
-                                    "Copy"
-                                },
-                                false,
-                                cx,
-                            ))
-                            .when(
-                                self.request_visible()
-                                    || self.ui.active_tool == Some(Tool::History),
-                                |d| {
-                                    d.child(div().h(rems(1.)).w(px(1.)).bg(palette.divider))
-                                        .child(self.button(
-                                            "Expand response",
-                                            0,
-                                            if self.ui.response_expanded {
-                                                "Restore split view"
-                                            } else {
-                                                "Expand response"
-                                            },
-                                            false,
-                                            cx,
-                                        ))
-                                },
-                            ),
-                    ),
-            )
+                                    self.button("Header text", 0, "View text", false, cx)
+                                }
+                                .border_0()
+                                .text_xs()
+                                .bg(transparent_black()),
+                            )
+                        })
+                        .child(div().h(rems(1.)).w(px(1.)).bg(palette.divider))
+                        .when(body, |d| {
+                            d.child(key("Download")).when(
+                                self.formatted.is_some()
+                                    && !self.headers
+                                    && self.ui.active_tool != Some(Tool::Runner),
+                                |d| d.child(key("Save view")),
+                            )
+                        })
+                        .when(
+                            !body
+                                || self
+                                    .visible_response()
+                                    .is_none_or(|r| r.large.is_none() || !r.binary),
+                            |d| {
+                                d.child(self.button(
+                                    "Copy",
+                                    0,
+                                    if self.output().contains('\0') {
+                                        "Copy Base64"
+                                    } else {
+                                        "Copy"
+                                    },
+                                    false,
+                                    cx,
+                                ))
+                            },
+                        )
+                        .when(
+                            self.request_visible() || self.ui.active_tool == Some(Tool::History),
+                            |d| {
+                                d.child(div().h(rems(1.)).w(px(1.)).bg(palette.divider))
+                                    .child(self.button(
+                                        "Expand response",
+                                        0,
+                                        if self.ui.response_expanded {
+                                            "Restore split view"
+                                        } else {
+                                            "Expand response"
+                                        },
+                                        false,
+                                        cx,
+                                    ))
+                            },
+                        ),
+                ),
+        )
     }
 
     pub(super) fn header_list(
